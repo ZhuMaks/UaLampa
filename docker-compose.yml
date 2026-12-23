@@ -1,18 +1,9 @@
 services:
-  api:
-    container_name: ualampa-api
-    build:
-      context: ./backend/UaLampa.Api
-      dockerfile_inline: |
-        FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
-        WORKDIR /src
-        COPY . .
-        RUN dotnet publish UaLampa.Api.csproj -c Release -o /app
-
-        FROM mcr.microsoft.com/dotnet/aspnet:10.0
-        WORKDIR /app
-        COPY --from=build /app .
-        ENTRYPOINT ["dotnet", "UaLampa.Api.dll"]
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: ualampa-flaresolverr
     ports:
-      - "5000:5000"
+      - "8191:8191"
+    environment:
+      - LOG_LEVEL=info
     restart: unless-stopped

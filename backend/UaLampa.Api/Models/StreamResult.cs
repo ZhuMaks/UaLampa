@@ -1,11 +1,24 @@
 namespace UaLampa.Api.Models;
 
-/// <summary>Один знайдений варіант відтворення.</summary>
-public class StreamResult
-{
-    public string Source { get; set; } = "";
-    public string Title { get; set; } = "";
-    public string Url { get; set; } = "";
-    public string? Quality { get; set; }
-    public string? AudioName { get; set; }
-}
+public sealed record StreamItem(
+    string Source,
+    string Quality,
+    string VoiceLabel,
+    string Title,
+    string Url,
+    string? Referer = null,
+    bool NeedsProxy = false);
+
+public sealed record PublicStreamItem(
+    string Source,
+    string Quality,
+    string VoiceLabel,
+    string Title,
+    string Url);
+
+public sealed record SourceSearchResult(
+    string Source,
+    bool Success,
+    List<StreamItem> Streams,
+    List<string> Diagnostics,
+    string? Error = null);
