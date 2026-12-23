@@ -11,6 +11,12 @@ namespace UaLampa.Api.Sources;
 
 public class ConfigurableDleSource : IVideoSource
 {
+    private static readonly string[] ExtraTitlePenalties =
+    [
+        "el camino", "ель каміно", "эль камино", "міні епізоди", "мини эпизоды",
+        "трейлер", "тизер", "документальний", "фільм про"
+    ];
+
     private readonly HttpClient httpClient;
     private readonly HttpClient flareClient;
     private readonly SiteSourceOptions options;
@@ -55,10 +61,10 @@ public class ConfigurableDleSource : IVideoSource
                     continue;
                 }
 
-                List<(string Url, string Title)> matches = FindMatches(searchHtml, mirror, query);
+                List<(string Url, string Title, int Score)> matches = FindMatches(searchHtml, mirror, query, request);
                 diagnostics.Add($"{mirror} query='{query}' matches={matches.Count}");
 
-                foreach ((string movieUrl, string movieTitle) in matches.Take(2))
+                foreach ((string movieUrl, string movieTitle, int score) in matches.Take(2))
                 {
                     string? movieHtml = await FetchHtmlAsync(movieUrl, searchUrl, diagnostics, cancellationToken);
                     if (string.IsNullOrWhiteSpace(movieHtml))
@@ -66,7 +72,7 @@ public class ConfigurableDleSource : IVideoSource
                         continue;
                     }
 
-                    List<StreamItem> extracted = await ExtractStreamsAsync(movieHtml, movieUrl, movieTitle, diagnostics, cancellationToken);
+                    List<StreamItem> extracted = await ExtractStreamsAsync(movieHtml, movieUrl, movieTitle, request, diagnostics, cancellationToken);
                     List<StreamItem> uaOnly = UkrainianAudioFilter.FilterList(extracted, siteIsUkrainianFirst: true);
                     collected.AddRange(uaOnly);
                 }
@@ -81,7 +87,11 @@ public class ConfigurableDleSource : IVideoSource
         return new SourceSearchResult(Name, true, collected, diagnostics);
     }
 
-    protected virtual List<(string Url, string Title)> FindMatches(string html, string mirror, string query)
+    protected virtual List<(string Url, string Title, int Score)> FindMatches(
+        string html,
+        string mirror,
+        string query,
+        MediaRequest request)
     {
         HtmlDocument doc = new HtmlDocument();
         doc.LoadHtml(html);
@@ -106,13 +116,12 @@ public class ConfigurableDleSource : IVideoSource
         }
 
         string normalizedQuery = NormalizeTitle(query);
-        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        List<(string Url, string Title)> matches = new List<(string Url, string Title)>();
+        Dictionary<string, (string Title, int Score)> bestByUrl = new Dictionary<string, (string Title, int Score)>(StringComparer.OrdinalIgnoreCase);
 
         foreach (HtmlNode node in nodes)
         {
             string href = node.GetAttributeValue("href", "").Trim();
-            if (string.IsNullOrWhiteSpace(href) || href.StartsWith('#'))
+            if (string.IsNullOrWhiteSpace(href) || href.StartsWith('#') || href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -120,38 +129,272 @@ public class ConfigurableDleSource : IVideoSource
             string absoluteUrl = href;
             if (!href.StartsWith("http", StringComparison.OrdinalIgnoreCase))
             {
-                absoluteUrl = new Uri(new Uri(mirror + "/"), href).ToString();
+                if (!Uri.TryCreate(new Uri(mirror + "/"), href, out Uri? built))
+                {
+                    continue;
+                }
+                absoluteUrl = built.ToString();
             }
 
-            if (!seen.Add(absoluteUrl))
+            string rawText = HtmlEntity.DeEntitize(node.InnerText);
+            string cleanTitle = ExtractCleanTitle(node, rawText);
+            if (string.IsNullOrWhiteSpace(cleanTitle))
             {
                 continue;
             }
 
-            string title = HtmlEntity.DeEntitize(node.InnerText).Trim();
-            if (string.IsNullOrWhiteSpace(title))
+            int score = ScoreCandidate(cleanTitle, rawText, absoluteUrl, normalizedQuery, request);
+            if (score < 40)
             {
-                HtmlNode? img = node.SelectSingleNode(".//img[@alt]");
-                if (img != null)
-                {
-                    title = HtmlEntity.DeEntitize(img.GetAttributeValue("alt", "")).Trim();
-                }
+                continue;
             }
 
-            string normalizedTitle = NormalizeTitle(title);
-            if (normalizedTitle.Contains(normalizedQuery, StringComparison.Ordinal))
+            if (!bestByUrl.TryGetValue(absoluteUrl, out (string Title, int Score) existing) || score > existing.Score)
             {
-                matches.Add((absoluteUrl, title));
+                bestByUrl[absoluteUrl] = (cleanTitle, score);
             }
         }
 
-        return matches;
+        return bestByUrl
+            .Select(entry => (entry.Key, entry.Value.Title, entry.Value.Score))
+            .OrderByDescending(item => item.Score)
+            .ToList();
+    }
+
+    private static string ExtractCleanTitle(HtmlNode node, string rawText)
+    {
+        string[] titleSelectors =
+        [
+            ".//div[contains(@class, 'title')]",
+            ".//span[contains(@class, 'title')]",
+            ".//h2",
+            ".//h3",
+            ".//h4"
+        ];
+
+        foreach (string selector in titleSelectors)
+        {
+            HtmlNode? titleNode = node.SelectSingleNode(selector);
+            if (titleNode != null)
+            {
+                string cleaned = NormalizeWhitespace(HtmlEntity.DeEntitize(titleNode.InnerText));
+                if (!string.IsNullOrWhiteSpace(cleaned) && !IsMetadataBadge(cleaned))
+                {
+                    return cleaned;
+                }
+            }
+        }
+
+        string[] lines = rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string line in lines)
+        {
+            string cleaned = NormalizeWhitespace(line);
+            if (string.IsNullOrWhiteSpace(cleaned) || IsMetadataBadge(cleaned))
+            {
+                continue;
+            }
+            return cleaned;
+        }
+
+        HtmlNode? img = node.SelectSingleNode(".//img[@alt]");
+        if (img != null)
+        {
+            return NormalizeWhitespace(HtmlEntity.DeEntitize(img.GetAttributeValue("alt", "")));
+        }
+
+        return "";
+    }
+
+    private static bool IsMetadataBadge(string line)
+    {
+        if (Regex.IsMatch(line, @"^\d+\s*сезон\b", RegexOptions.IgnoreCase))
+        {
+            return true;
+        }
+        if (Regex.IsMatch(line, @"^\d+\s*сер[іи]я\b", RegexOptions.IgnoreCase))
+        {
+            return true;
+        }
+        if (Regex.IsMatch(line, @"^\d{3,4}[pр]$", RegexOptions.IgnoreCase))
+        {
+            return true;
+        }
+        if (Regex.IsMatch(line, @"^\d+([.,]\d+)?$"))
+        {
+            return true;
+        }
+        if (Regex.IsMatch(line, @"^(HD|FHD|FullHD|CAMRip|WEB-DL|BDRip)$", RegexOptions.IgnoreCase))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static int ScoreCandidate(
+        string cleanTitle,
+        string rawText,
+        string url,
+        string normalizedQuery,
+        MediaRequest request)
+    {
+        string normalizedFullTitle = NormalizeTitle(cleanTitle);
+        string strippedForCompare = Regex.Replace(cleanTitle, @"[\(\[]\s*(?:сезон|season)\s*\d+\s*[\)\]]", "", RegexOptions.IgnoreCase);
+        strippedForCompare = Regex.Replace(strippedForCompare, @"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", "");
+
+        string[] segments = strippedForCompare.Split(['/', '|'], StringSplitOptions.RemoveEmptyEntries);
+        int score = 0;
+        bool matchedTitle = false;
+
+        foreach (string segment in segments)
+        {
+            string normalizedSegment = NormalizeTitle(segment);
+            if (string.IsNullOrWhiteSpace(normalizedSegment))
+            {
+                continue;
+            }
+
+            if (string.Equals(normalizedSegment, normalizedQuery, StringComparison.Ordinal))
+            {
+                score = Math.Max(score, 100);
+                matchedTitle = true;
+            }
+            else if (normalizedSegment.Contains(normalizedQuery, StringComparison.Ordinal))
+            {
+                int partial = 45;
+                if (normalizedSegment.Length > normalizedQuery.Length + 6)
+                {
+                    partial = partial - 15;
+                }
+                score = Math.Max(score, partial);
+                matchedTitle = true;
+            }
+        }
+
+        if (!matchedTitle)
+        {
+            if (normalizedFullTitle.Contains(normalizedQuery, StringComparison.Ordinal))
+            {
+                score = 35;
+                matchedTitle = true;
+            }
+            else
+            {
+                return -100;
+            }
+        }
+
+        foreach (string penaltyWord in ExtraTitlePenalties)
+        {
+            if (normalizedFullTitle.Contains(penaltyWord, StringComparison.Ordinal) &&
+                !normalizedQuery.Contains(penaltyWord, StringComparison.Ordinal))
+            {
+                score = score - 90;
+            }
+        }
+
+        int? explicitSeason = TryExtractExplicitSeason(cleanTitle, url);
+        if (explicitSeason.HasValue)
+        {
+            if (string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase))
+            {
+                if (explicitSeason.Value == request.Season)
+                {
+                    score = score + 80;
+                }
+                else
+                {
+                    score = score - 200;
+                }
+            }
+            else
+            {
+                score = score - 100;
+            }
+        }
+
+        string lowerUrl = url.ToLowerInvariant();
+        if (string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase))
+        {
+            if (lowerUrl.Contains("/serial") || lowerUrl.Contains("/series"))
+            {
+                score = score + 15;
+            }
+            else if (lowerUrl.Contains("/film") || lowerUrl.Contains("/movie"))
+            {
+                score = score - 50;
+            }
+        }
+
+        if (request.Year.HasValue)
+        {
+            MatchCollection yearMatches = Regex.Matches(rawText, @"\b(19\d{2}|20\d{2})\b");
+            if (yearMatches.Count > 0)
+            {
+                bool exactYearFound = false;
+                bool closeYearFound = false;
+
+                foreach (Match yearMatch in yearMatches)
+                {
+                    if (int.TryParse(yearMatch.Groups[1].Value, out int foundYear))
+                    {
+                        if (foundYear == request.Year.Value)
+                        {
+                            exactYearFound = true;
+                            break;
+                        }
+                        if (Math.Abs(foundYear - request.Year.Value) <= 1)
+                        {
+                            closeYearFound = true;
+                        }
+                    }
+                }
+
+                if (exactYearFound)
+                {
+                    score = score + 30;
+                }
+                else if (!closeYearFound)
+                {
+                    score = score - 35;
+                }
+            }
+        }
+
+        return score;
+    }
+
+    private static int? TryExtractExplicitSeason(string title, string url)
+    {
+        Match titleMatch = Regex.Match(
+            title,
+            @"(?:[\(\[]\s*(?:сезон|season)\s*(\d{1,2})\s*[\)\]]|[\(\[]\s*(\d{1,2})\s*(?:сезон|season)\s*[\)\]]|[-–—]\s*(?:сезон|season)\s*(\d{1,2})\s*$)",
+            RegexOptions.IgnoreCase);
+
+        if (titleMatch.Success)
+        {
+            for (int i = 1; i <= 3; i++)
+            {
+                if (titleMatch.Groups[i].Success && int.TryParse(titleMatch.Groups[i].Value, out int seasonNumber))
+                {
+                    return seasonNumber;
+                }
+            }
+        }
+
+        Match urlMatch = Regex.Match(url, @"season[-_]?(\d{1,2})(?:[^0-9]|$)", RegexOptions.IgnoreCase);
+        if (urlMatch.Success && int.TryParse(urlMatch.Groups[1].Value, out int urlSeason))
+        {
+            return urlSeason;
+        }
+
+        return null;
     }
 
     private async Task<List<StreamItem>> ExtractStreamsAsync(
         string html,
         string pageUrl,
         string title,
+        MediaRequest request,
         List<string> diagnostics,
         CancellationToken cancellationToken)
     {
@@ -165,7 +408,7 @@ public class ConfigurableDleSource : IVideoSource
         if (iframes != null)
         {
             HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (HtmlNode iframe in iframes.Take(4))
+            foreach (HtmlNode iframe in iframes.Take(6))
             {
                 string rawSrc = iframe.GetAttributeValue("src", "");
                 if (string.IsNullOrWhiteSpace(rawSrc))
@@ -176,6 +419,13 @@ public class ConfigurableDleSource : IVideoSource
                 if (rawSrc.StartsWith("//"))
                 {
                     rawSrc = "https:" + rawSrc;
+                }
+
+                if (rawSrc.Contains("/trailer/", StringComparison.OrdinalIgnoreCase) ||
+                    rawSrc.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+                    rawSrc.Contains("youtu.be", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
                 }
 
                 if (!rawSrc.StartsWith("http", StringComparison.OrdinalIgnoreCase) || !visited.Add(rawSrc))
@@ -192,7 +442,64 @@ public class ConfigurableDleSource : IVideoSource
             }
         }
 
-        return results;
+        List<StreamItem> deduplicated = Deduplicate(results);
+        if (string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase))
+        {
+            return FilterByEpisode(deduplicated, request.Season, request.Episode);
+        }
+
+        return deduplicated.Take(8).ToList();
+    }
+
+    private static List<StreamItem> FilterByEpisode(List<StreamItem> items, int season, int episode)
+    {
+        bool anyHasEpisodeTag = false;
+        List<StreamItem> exactMatches = new List<StreamItem>();
+
+        foreach (StreamItem item in items)
+        {
+            if (TryParseEpisodeFromUrl(item.Url, out int parsedSeason, out int parsedEpisode))
+            {
+                anyHasEpisodeTag = true;
+                if (parsedSeason == season && parsedEpisode == episode)
+                {
+                    string label = $"{item.Title} • S{season:D2}E{episode:D2}";
+                    exactMatches.Add(item with { Title = label });
+                }
+            }
+        }
+
+        if (anyHasEpisodeTag)
+        {
+            return exactMatches;
+        }
+
+        return items.Take(8).ToList();
+    }
+
+    private static bool TryParseEpisodeFromUrl(string url, out int season, out int episode)
+    {
+        season = 0;
+        episode = 0;
+
+        string pathOnly = url.Split('?')[0];
+        Match seMatch = Regex.Match(pathOnly, @"(?:^|[./_\-\s])s0*(\d{1,2})e0*(\d{1,3})(?:$|[./_\-\s])", RegexOptions.IgnoreCase);
+        if (seMatch.Success &&
+            int.TryParse(seMatch.Groups[1].Value, out season) &&
+            int.TryParse(seMatch.Groups[2].Value, out episode))
+        {
+            return true;
+        }
+
+        Match xMatch = Regex.Match(pathOnly, @"(?:^|[./_\-\s])(\d{1,2})x0*(\d{1,3})(?:$|[./_\-\s])", RegexOptions.IgnoreCase);
+        if (xMatch.Success &&
+            int.TryParse(xMatch.Groups[1].Value, out season) &&
+            int.TryParse(xMatch.Groups[2].Value, out episode))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private List<StreamItem> ScanDirectMediaUrls(string normalizedHtml, string referer, string title)
@@ -203,7 +510,7 @@ public class ConfigurableDleSource : IVideoSource
             @"(?:https?:)?//[^""'\s<>()\[\],;]+\.(?:m3u8|mp4)[^""'\s<>()\[\],;]*",
             RegexOptions.IgnoreCase);
 
-        foreach (Match match in matches.Take(12))
+        foreach (Match match in matches.Take(300))
         {
             string url = match.Value.TrimEnd('.', ',', ';');
             if (url.StartsWith("//"))
@@ -321,6 +628,11 @@ public class ConfigurableDleSource : IVideoSource
             return "480p";
         }
         return "Auto";
+    }
+
+    private static string NormalizeWhitespace(string text)
+    {
+        return Regex.Replace(text, @"\s+", " ").Trim();
     }
 
     private static string NormalizeTitle(string text)
