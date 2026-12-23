@@ -1,0 +1,19 @@
+# .NET
+bin/
+obj/
+publish/
+*.user
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# Локальні налаштування та секрети
+appsettings.*.local.json
+.env
+
+# Логи та ОС
+*.log
+.DS_Store
+Thumbs.db
