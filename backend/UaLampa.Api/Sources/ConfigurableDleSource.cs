@@ -572,6 +572,7 @@ public class ConfigurableDleSource : IVideoSource
 
         List<string> fallbackPlayers = ExtractPlayerUrls(fragmentDoc, normalizedFragment, pageUrl, visited);
         diagnostics.Add($"dleAjax entries=0 fallbackPlayers={fallbackPlayers.Count}");
+        diagnostics.Add($"dleAjax sample={Shorten(NormalizeWhitespace(playlistHtml), 200)}");
 
         foreach (string playerUrl in fallbackPlayers.Take(GetMaxPlayersLimit()))
         {
