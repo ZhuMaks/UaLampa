@@ -2,6 +2,8 @@
     'use strict';
 
     var STORAGE_URL_KEY = 'ualampa_backend_url';
+    var STORAGE_LAST_WATCHED_KEY = 'ualampa_last_watched';
+    var WATCHED_PERCENT_THRESHOLD = 90;
 
     function getBackendUrl() {
         var saved = Lampa.Storage.get(STORAGE_URL_KEY, '');
@@ -35,6 +37,248 @@
                 Lampa.Settings.update();
             }
         });
+    }
+
+    function isSeriesCard(movie) {
+        if (!movie) {
+            return false;
+        }
+        return Boolean(movie.first_air_date || movie.original_name);
+    }
+
+    function padTwoDigits(number) {
+        var value = Number(number) || 0;
+        if (value < 10) {
+            return '0' + String(value);
+        }
+        return String(value);
+    }
+
+    function getLastWatchedMap() {
+        var map = Lampa.Storage.get(STORAGE_LAST_WATCHED_KEY, {});
+        if (!map || typeof map !== 'object') {
+            return {};
+        }
+        return map;
+    }
+
+    function getLastWatched(movie) {
+        if (!movie || !movie.id) {
+            return null;
+        }
+        var map = getLastWatchedMap();
+        var entry = map[String(movie.id)];
+        if (!entry) {
+            return null;
+        }
+        return entry;
+    }
+
+    function saveLastWatched(movie, season, episode, stream) {
+        if (!movie || !movie.id) {
+            return;
+        }
+        var map = getLastWatchedMap();
+        map[String(movie.id)] = {
+            season: Number(season) || 1,
+            episode: Number(episode) || 1,
+            source: stream.source || '',
+            voiceLabel: stream.voiceLabel || '',
+            updatedAt: Date.now()
+        };
+        Lampa.Storage.set(STORAGE_LAST_WATCHED_KEY, map);
+    }
+
+    function getTimelineBaseTitle(movie) {
+        if (movie.original_name) {
+            return String(movie.original_name);
+        }
+        if (movie.original_title) {
+            return String(movie.original_title);
+        }
+        if (movie.name) {
+            return String(movie.name);
+        }
+        if (movie.title) {
+            return String(movie.title);
+        }
+        return String(movie.id || '');
+    }
+
+    function buildTimelineHash(movie, isSeries, season, episode) {
+        if (typeof Lampa === 'undefined' || !Lampa.Utils || !Lampa.Utils.hash) {
+            return '';
+        }
+        var baseTitle = getTimelineBaseTitle(movie);
+        if (isSeries) {
+            var separator = '';
+            if (season > 10) {
+                separator = ':';
+            }
+            return Lampa.Utils.hash(String(season) + separator + String(episode) + baseTitle);
+        }
+        return Lampa.Utils.hash(baseTitle);
+    }
+
+    function getTimelineView(movie, isSeries, season, episode) {
+        if (typeof Lampa === 'undefined' || !Lampa.Timeline || !Lampa.Timeline.view) {
+            return null;
+        }
+        var hash = buildTimelineHash(movie, isSeries, season, episode);
+        if (!hash) {
+            return null;
+        }
+        return Lampa.Timeline.view(hash);
+    }
+
+    function getTimelinePercent(timeline) {
+        if (!timeline) {
+            return 0;
+        }
+        if (typeof timeline.percent === 'number' && timeline.percent > 0) {
+            return Math.min(100, Math.round(timeline.percent));
+        }
+        if (timeline.duration > 0 && timeline.time > 0) {
+            return Math.min(100, Math.round((timeline.time / timeline.duration) * 100));
+        }
+        return 0;
+    }
+
+    function formatTime(totalSeconds) {
+        var secondsValue = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+        var hours = Math.floor(secondsValue / 3600);
+        var minutes = Math.floor((secondsValue % 3600) / 60);
+        var seconds = secondsValue % 60;
+        if (hours > 0) {
+            return String(hours) + ':' + padTwoDigits(minutes) + ':' + padTwoDigits(seconds);
+        }
+        return padTwoDigits(minutes) + ':' + padTwoDigits(seconds);
+    }
+
+    function formatTimelineLabel(timeline) {
+        if (!timeline) {
+            return '';
+        }
+        var percent = getTimelinePercent(timeline);
+        if (percent <= 0) {
+            return '';
+        }
+        if (percent >= WATCHED_PERCENT_THRESHOLD) {
+            return '✓ Переглянуто';
+        }
+        if (timeline.time > 0) {
+            return '▶ ' + formatTime(timeline.time) + ' (' + String(percent) + '%)';
+        }
+        return '▶ ' + String(percent) + '%';
+    }
+
+    function getSeasonEpisodeCount(movie, seasonNumber) {
+        if (movie && Array.isArray(movie.seasons)) {
+            for (var i = 0; i < movie.seasons.length; i++) {
+                var seasonInfo = movie.seasons[i];
+                if (seasonInfo && Number(seasonInfo.season_number) === Number(seasonNumber)) {
+                    var count = Number(seasonInfo.episode_count) || 0;
+                    if (count > 0) {
+                        return Math.min(count, 100);
+                    }
+                }
+            }
+        }
+        return 30;
+    }
+
+    function getSeasonCount(movie) {
+        var maxSeasons = Number(movie && movie.number_of_seasons) || 0;
+        if (maxSeasons <= 0 && movie && Array.isArray(movie.seasons)) {
+            for (var i = 0; i < movie.seasons.length; i++) {
+                var seasonInfo = movie.seasons[i];
+                if (seasonInfo && Number(seasonInfo.season_number) > maxSeasons) {
+                    maxSeasons = Number(seasonInfo.season_number);
+                }
+            }
+        }
+        if (maxSeasons <= 0) {
+            maxSeasons = 10;
+        }
+        return Math.min(maxSeasons, 50);
+    }
+
+    function buildSeasonSubtitle(movie, seasonNumber, lastWatched) {
+        var episodeCount = getSeasonEpisodeCount(movie, seasonNumber);
+        var watchedCount = 0;
+        var startedCount = 0;
+
+        for (var ep = 1; ep <= episodeCount; ep++) {
+            var timeline = getTimelineView(movie, true, seasonNumber, ep);
+            var percent = getTimelinePercent(timeline);
+            if (percent >= WATCHED_PERCENT_THRESHOLD) {
+                watchedCount = watchedCount + 1;
+            } else if (percent > 0) {
+                startedCount = startedCount + 1;
+            }
+        }
+
+        var parts = [];
+        if (watchedCount > 0) {
+            parts.push('Переглянуто: ' + String(watchedCount) + '/' + String(episodeCount));
+        } else if (startedCount > 0) {
+            parts.push('Розпочато: ' + String(startedCount) + '/' + String(episodeCount));
+        }
+
+        if (lastWatched && Number(lastWatched.season) === Number(seasonNumber)) {
+            var lastLabel = 'Остання: серія ' + String(lastWatched.episode);
+            if (lastWatched.source) {
+                lastLabel = lastLabel + ' (' + String(lastWatched.source) + ')';
+            }
+            parts.push(lastLabel);
+        }
+
+        if (parts.length === 0) {
+            return 'Серій: ' + String(episodeCount);
+        }
+        return parts.join(' • ');
+    }
+
+    function addToHistory(movie) {
+        if (!movie || typeof Lampa === 'undefined' || !Lampa.Favorite || !Lampa.Favorite.add) {
+            return;
+        }
+        try {
+            Lampa.Favorite.add('history', movie, 100);
+        } catch (err) {
+        }
+    }
+
+    function buildPlayerTitle(title, isSeries, season, episode, stream) {
+        var suffix = ' (' + String(stream.source || '') + ' ' + String(stream.quality || '') + ')';
+        if (isSeries) {
+            return title + ' S' + padTwoDigits(season) + 'E' + padTwoDigits(episode) + suffix;
+        }
+        return title + suffix;
+    }
+
+    function playSelectedStream(movie, isSeries, season, episode, stream, title) {
+        var timeline = getTimelineView(movie, isSeries, season, episode);
+        var playItem = {
+            title: buildPlayerTitle(title, isSeries, season, episode, stream),
+            url: stream.url
+        };
+
+        if (timeline) {
+            playItem.timeline = timeline;
+        }
+
+        addToHistory(movie);
+        saveLastWatched(movie, season, episode, stream);
+
+        Lampa.Player.play(playItem);
+        Lampa.Player.playlist([playItem]);
+
+        if (Lampa.Player.callback) {
+            Lampa.Player.callback(function () {
+                Lampa.Controller.toggle('full_start');
+            });
+        }
     }
 
     function extractAlternativeTitles(data, primaryTitle, originalTitle) {
@@ -119,7 +363,7 @@
         }
     }
 
-    function sendBackendSearch(baseUrl, title, query) {
+    function sendBackendSearch(baseUrl, movie, isSeries, season, episode, title, query) {
         fetch(baseUrl + '/api/search' + query)
             .then(function (response) {
                 if (!response.ok) {
@@ -134,25 +378,37 @@
                     return;
                 }
 
+                var timeline = getTimelineView(movie, isSeries, season, episode);
+                var statusLabel = formatTimelineLabel(timeline);
                 var items = streams.map(function (stream) {
+                    var subtitle = stream.voiceLabel + ' — ' + stream.title;
+                    if (statusLabel) {
+                        subtitle = subtitle + ' • ' + statusLabel;
+                    }
                     return {
                         title: stream.source + ' • ' + stream.quality,
-                        subtitle: stream.voiceLabel + ' — ' + stream.title,
+                        subtitle: subtitle,
                         stream: stream
                     };
                 });
 
+                var selectTitle = 'Вибір потоку (UA)';
+                if (isSeries) {
+                    selectTitle = 'S' + padTwoDigits(season) + 'E' + padTwoDigits(episode) + ' — Вибір потоку (UA)';
+                }
+
                 Lampa.Select.show({
-                    title: 'Вибір потоку (UA)',
+                    title: selectTitle,
                     items: items,
                     onSelect: function (selected) {
-                        Lampa.Player.play({
-                            title: title + ' (' + selected.stream.source + ' ' + selected.stream.quality + ')',
-                            url: selected.stream.url
-                        });
+                        playSelectedStream(movie, isSeries, season, episode, selected.stream, title);
                     },
                     onBack: function () {
-                        Lampa.Controller.toggle('full_start');
+                        if (isSeries) {
+                            openEpisodePicker(movie, season);
+                        } else {
+                            Lampa.Controller.toggle('full_start');
+                        }
                     }
                 });
             })
@@ -168,7 +424,7 @@
             return;
         }
 
-        var isSeries = Boolean(movie.first_air_date || movie.original_name);
+        var isSeries = isSeriesCard(movie);
         var type = 'movie';
         if (isSeries) {
             type = 'tv';
@@ -197,17 +453,71 @@
             if (altTitles.length > 0) {
                 fullQuery = query + '&alt=' + encodeURIComponent(altTitles.join('|'));
             }
-            sendBackendSearch(baseUrl, title, fullQuery);
+            sendBackendSearch(baseUrl, movie, isSeries, season, episode, title, fullQuery);
+        });
+    }
+
+    function openEpisodePicker(movie, seasonNumber) {
+        var episodeCount = getSeasonEpisodeCount(movie, seasonNumber);
+        var lastWatched = getLastWatched(movie);
+        var episodeItems = [];
+
+        for (var ep = 1; ep <= episodeCount; ep++) {
+            var timeline = getTimelineView(movie, true, seasonNumber, ep);
+            var statusLabel = formatTimelineLabel(timeline);
+            var isLastEpisode = false;
+            if (lastWatched && Number(lastWatched.season) === Number(seasonNumber) && Number(lastWatched.episode) === ep) {
+                isLastEpisode = true;
+            }
+
+            var subtitleParts = [];
+            if (statusLabel) {
+                subtitleParts.push(statusLabel);
+            }
+            if (isLastEpisode) {
+                subtitleParts.push('Остання');
+            }
+
+            var item = {
+                title: 'Серія ' + String(ep),
+                episode: ep,
+                selected: isLastEpisode
+            };
+            if (subtitleParts.length > 0) {
+                item.subtitle = subtitleParts.join(' • ');
+            }
+
+            episodeItems.push(item);
+        }
+
+        Lampa.Select.show({
+            title: 'Сезон ' + String(seasonNumber) + ' — Серія',
+            items: episodeItems,
+            onSelect: function (chosenEpisode) {
+                fetchStreams(movie, seasonNumber, chosenEpisode.episode);
+            },
+            onBack: function () {
+                openSeriesPicker(movie);
+            }
         });
     }
 
     function openSeriesPicker(movie) {
-        var maxSeasons = movie.number_of_seasons || 10;
+        var maxSeasons = getSeasonCount(movie);
+        var lastWatched = getLastWatched(movie);
         var seasonItems = [];
+
         for (var s = 1; s <= maxSeasons; s++) {
+            var isLastSeason = false;
+            if (lastWatched && Number(lastWatched.season) === s) {
+                isLastSeason = true;
+            }
+
             seasonItems.push({
-                title: 'Сезон ' + s,
-                season: s
+                title: 'Сезон ' + String(s),
+                subtitle: buildSeasonSubtitle(movie, s, lastWatched),
+                season: s,
+                selected: isLastSeason
             });
         }
 
@@ -215,24 +525,7 @@
             title: 'Сезон',
             items: seasonItems,
             onSelect: function (chosenSeason) {
-                var episodeItems = [];
-                for (var ep = 1; ep <= 30; ep++) {
-                    episodeItems.push({
-                        title: 'Серія ' + ep,
-                        episode: ep
-                    });
-                }
-
-                Lampa.Select.show({
-                    title: 'Сезон ' + chosenSeason.season + ' — Серія',
-                    items: episodeItems,
-                    onSelect: function (chosenEpisode) {
-                        fetchStreams(movie, chosenSeason.season, chosenEpisode.episode);
-                    },
-                    onBack: function () {
-                        Lampa.Controller.toggle('full_start');
-                    }
-                });
+                openEpisodePicker(movie, chosenSeason.season);
             },
             onBack: function () {
                 Lampa.Controller.toggle('full_start');
@@ -255,8 +548,7 @@
         );
 
         button.on('hover:enter', function () {
-            var isSeries = Boolean(movie.first_air_date || movie.original_name);
-            if (isSeries) {
+            if (isSeriesCard(movie)) {
                 openSeriesPicker(movie);
             } else {
                 fetchStreams(movie, 1, 1);
