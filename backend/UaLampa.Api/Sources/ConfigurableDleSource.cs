@@ -19,7 +19,7 @@ public class ConfigurableDleSource : IVideoSource
 
     private static readonly string[] KnownPlayerHosts =
     [
-        "ashdi.vip", "tortuga.wtf", "zetvideo.net", "hdvbua.pro"
+        "ashdi.vip", "tortuga.wtf", "tortuga.tw", "zetvideo.net", "hdvbua.pro"
     ];
 
     private readonly HttpClient httpClient;
@@ -994,7 +994,7 @@ public class ConfigurableDleSource : IVideoSource
 
         MatchCollection embeddedMatches = Regex.Matches(
             normalizedHtml,
-            @"(?:https?:)?//(?:[a-z0-9-]+\.)?(?:ashdi\.vip|tortuga\.wtf|zetvideo\.net|hdvbua\.pro)/(?:vod|serial|embed|vid)/[^""'\s<>()\[\],;\\]+",
+            @"(?:https?:)?//(?:[a-z0-9-]+\.)?(?:ashdi\.vip|tortuga\.wtf|tortuga\.tw|zetvideo\.net|hdvbua\.pro)/(?:vod|serial|embed|vid)/[^""'\s<>()\[\],;\\]+",
             RegexOptions.IgnoreCase);
 
         foreach (Match match in embeddedMatches)
