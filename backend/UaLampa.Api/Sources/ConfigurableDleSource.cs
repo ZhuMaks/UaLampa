@@ -1169,9 +1169,15 @@ public class ConfigurableDleSource : IVideoSource
             if (Uri.TryCreate(referer, UriKind.Absolute, out Uri? refererUri))
             {
                 request.Headers.Referrer = refererUri;
+                request.Headers.TryAddWithoutValidation("Origin", refererUri.GetLeftPart(UriPartial.Authority));
             }
 
+            request.Headers.TryAddWithoutValidation("Accept", "application/json, text/javascript, */*; q=0.01");
             request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "empty");
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "cors");
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "same-origin");
+
             if (!string.IsNullOrWhiteSpace(lastFlareUserAgent))
             {
                 request.Headers.UserAgent.Clear();
