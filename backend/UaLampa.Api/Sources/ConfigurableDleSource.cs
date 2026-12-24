@@ -524,7 +524,8 @@ public class ConfigurableDleSource : IVideoSource
             }
 
             string quality = DetectQuality(url);
-            items.Add(new StreamItem(Name, quality, "Українська", title, url, referer, false));
+            bool needsProxy = url.Contains("ashdi.vip", StringComparison.OrdinalIgnoreCase);
+            items.Add(new StreamItem(Name, quality, "Українська", title, url, referer, needsProxy));
         }
 
         return items;

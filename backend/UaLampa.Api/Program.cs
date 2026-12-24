@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.RegularExpressions;
 using UaLampa.Api.Models;
 using UaLampa.Api.Options;
 using UaLampa.Api.Services;
@@ -53,6 +54,13 @@ builder.Services.AddHttpClient("FlareSolverr", client =>
 builder.Services.AddHttpClient("StreamProxy", client =>
 {
     client.Timeout = Timeout.InfiniteTimeSpan;
+    client.DefaultRequestHeaders.UserAgent.ParseAdd(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("uk-UA,uk;q=0.9,en;q=0.7");
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    AutomaticDecompression = DecompressionMethods.All,
+    AllowAutoRedirect = true
 });
 
 AppSourcesSection sourcesSection = builder.Configuration.GetSection("Sources").Get<AppSourcesSection>() ?? new AppSourcesSection();
@@ -188,6 +196,8 @@ app.MapGet("/api/proxy", async (
     if (!string.IsNullOrWhiteSpace(referer) && StreamProxyHelper.IsAllowedExternalUrl(referer, out Uri? refererUri) && refererUri != null)
     {
         request.Headers.Referrer = refererUri;
+        string origin = refererUri.GetLeftPart(UriPartial.Authority);
+        request.Headers.TryAddWithoutValidation("Origin", origin);
     }
 
     if (context.Request.Headers.TryGetValue("Range", out Microsoft.Extensions.Primitives.StringValues rangeHeader))
@@ -196,11 +206,48 @@ app.MapGet("/api/proxy", async (
     }
 
     using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-    context.Response.StatusCode = (int)response.StatusCode;
 
+    Uri effectiveBaseUri = targetUri;
+    if (response.RequestMessage != null && response.RequestMessage.RequestUri != null)
+    {
+        effectiveBaseUri = response.RequestMessage.RequestUri;
+    }
+
+    string? mediaType = response.Content.Headers.ContentType?.MediaType;
+    bool isPlaylist = effectiveBaseUri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase);
+    if (!isPlaylist && !string.IsNullOrWhiteSpace(mediaType) && mediaType.Contains("mpegurl", StringComparison.OrdinalIgnoreCase))
+    {
+        isPlaylist = true;
+    }
+
+    if (response.IsSuccessStatusCode && isPlaylist)
+    {
+        string body = await response.Content.ReadAsStringAsync(cancellationToken);
+        string proxyBase = StreamProxyHelper.BuildBaseUrl(context, configuredPublicBase).TrimEnd('/');
+        string proxyPrefix = $"{proxyBase}/api/proxy";
+        string rewritten = RewriteM3u8Playlist(body, effectiveBaseUri, proxyPrefix, referer);
+        return Results.Text(rewritten, "application/vnd.apple.mpegurl");
+    }
+
+    context.Response.StatusCode = (int)response.StatusCode;
     if (response.Content.Headers.ContentType != null)
     {
         context.Response.ContentType = response.Content.Headers.ContentType.ToString();
+    }
+
+    if (response.Content.Headers.ContentLength.HasValue)
+    {
+        context.Response.ContentLength = response.Content.Headers.ContentLength.Value;
+    }
+
+    if (response.Headers.AcceptRanges.Count > 0)
+    {
+        context.Response.Headers.AcceptRanges = response.Headers.AcceptRanges.ToArray();
+    }
+
+    if (response.Content.Headers.ContentRange != null)
+    {
+        context.Response.Headers.ContentRange = response.Content.Headers.ContentRange.ToString();
     }
 
     await response.Content.CopyToAsync(context.Response.Body, cancellationToken);
@@ -208,3 +255,75 @@ app.MapGet("/api/proxy", async (
 });
 
 app.Run();
+
+static string RewriteM3u8Playlist(string playlistContent, Uri baseUri, string proxyPrefix, string? referer)
+{
+    string[] lines = playlistContent.Split('\n');
+    for (int i = 0; i < lines.Length; i++)
+    {
+        string line = lines[i].Trim();
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            lines[i] = line;
+            continue;
+        }
+
+        if (line.StartsWith('#'))
+        {
+            if (line.Contains("URI=\"", StringComparison.OrdinalIgnoreCase))
+            {
+                lines[i] = Regex.Replace(
+                    line,
+                    "URI=\"([^\"]+)\"",
+                    match =>
+                    {
+                        string rawAttrUri = match.Groups[1].Value;
+                        string proxiedAttrUri = BuildProxySegmentUrl(proxyPrefix, baseUri, rawAttrUri, referer);
+                        return $"URI=\"{proxiedAttrUri}\"";
+                    },
+                    RegexOptions.IgnoreCase);
+            }
+            else
+            {
+                lines[i] = line;
+            }
+
+            continue;
+        }
+
+        lines[i] = BuildProxySegmentUrl(proxyPrefix, baseUri, line, referer);
+    }
+
+    return string.Join('\n', lines);
+}
+
+static string BuildProxySegmentUrl(string proxyPrefix, Uri baseUri, string rawReference, string? referer)
+{
+    if (string.IsNullOrWhiteSpace(rawReference) || rawReference.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+    {
+        return rawReference;
+    }
+
+    if (rawReference.StartsWith(proxyPrefix, StringComparison.OrdinalIgnoreCase))
+    {
+        return rawReference;
+    }
+
+    if (!Uri.TryCreate(baseUri, rawReference, out Uri? resolvedUri))
+    {
+        return rawReference;
+    }
+
+    if (!StreamProxyHelper.IsAllowedExternalUrl(resolvedUri.ToString(), out Uri? safeUri) || safeUri == null)
+    {
+        return rawReference;
+    }
+
+    string result = $"{proxyPrefix}?url={Uri.EscapeDataString(safeUri.ToString())}";
+    if (!string.IsNullOrWhiteSpace(referer))
+    {
+        result = $"{result}&referer={Uri.EscapeDataString(referer)}";
+    }
+
+    return result;
+}
