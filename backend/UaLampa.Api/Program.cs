@@ -200,12 +200,17 @@ app.MapGet("/api/proxy", async (
         request.Headers.TryAddWithoutValidation("Origin", origin);
     }
 
-    if (context.Request.Headers.TryGetValue("Range", out Microsoft.Extensions.Primitives.StringValues rangeHeader))
+    bool targetLooksLikePlaylist = targetUri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase);
+    if (!targetLooksLikePlaylist && context.Request.Headers.TryGetValue("Range", out Microsoft.Extensions.Primitives.StringValues rangeHeader))
     {
         request.Headers.TryAddWithoutValidation("Range", rangeHeader.ToString());
     }
 
     using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+    if (!response.IsSuccessStatusCode)
+    {
+        Console.WriteLine($"[proxy] {(int)response.StatusCode} {targetUri}");
+    }
 
     Uri effectiveBaseUri = targetUri;
     if (response.RequestMessage != null && response.RequestMessage.RequestUri != null)
@@ -226,7 +231,10 @@ app.MapGet("/api/proxy", async (
         string proxyBase = StreamProxyHelper.BuildBaseUrl(context, configuredPublicBase).TrimEnd('/');
         string proxyPrefix = $"{proxyBase}/api/proxy";
         string rewritten = RewriteM3u8Playlist(body, effectiveBaseUri, proxyPrefix, referer);
-        return Results.Text(rewritten, "application/vnd.apple.mpegurl");
+        context.Response.StatusCode = 200;
+        context.Response.ContentType = "application/vnd.apple.mpegurl";
+        await context.Response.WriteAsync(rewritten, cancellationToken);
+        return Results.Empty;
     }
 
     context.Response.StatusCode = (int)response.StatusCode;

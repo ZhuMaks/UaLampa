@@ -388,10 +388,16 @@ public class ConfigurableDleSource : IVideoSource
             }
         }
 
-        Match urlMatch = Regex.Match(url, @"season[-_]?(\d{1,2})(?:[^0-9]|$)", RegexOptions.IgnoreCase);
-        if (urlMatch.Success && int.TryParse(urlMatch.Groups[1].Value, out int urlSeason))
+        Match urlBeforeMatch = Regex.Match(url, @"(?:season|sezon)[-_]?(\d{1,2})(?:[^0-9]|$)", RegexOptions.IgnoreCase);
+        if (urlBeforeMatch.Success && int.TryParse(urlBeforeMatch.Groups[1].Value, out int urlSeasonBefore))
         {
-            return urlSeason;
+            return urlSeasonBefore;
+        }
+
+        Match urlAfterMatch = Regex.Match(url, @"(?:^|[^0-9])(\d{1,2})[-_](?:season|sezon)(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase);
+        if (urlAfterMatch.Success && int.TryParse(urlAfterMatch.Groups[1].Value, out int urlSeasonAfter))
+        {
+            return urlSeasonAfter;
         }
 
         return null;
@@ -402,6 +408,52 @@ public class ConfigurableDleSource : IVideoSource
         string pageUrl,
         string title,
         MediaRequest request,
+        List<string> diagnostics,
+        CancellationToken cancellationToken)
+    {
+        List<StreamItem> results = await CollectStreamsFromPageAsync(html, pageUrl, title, diagnostics, cancellationToken);
+        bool isTv = string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase);
+
+        if (isTv && results.Count == 0)
+        {
+            HtmlDocument doc = new HtmlDocument();
+            doc.LoadHtml(html);
+            List<string> episodePages = FindEpisodePageUrls(doc, pageUrl, request.Season, request.Episode);
+            diagnostics.Add($"epPages={episodePages.Count}");
+
+            foreach (string episodeUrl in episodePages.Take(2))
+            {
+                string? episodeHtml = await FetchHtmlAsync(episodeUrl, pageUrl, diagnostics, cancellationToken);
+                if (string.IsNullOrWhiteSpace(episodeHtml))
+                {
+                    diagnostics.Add($"epPage empty url={Shorten(episodeUrl, 120)}");
+                    continue;
+                }
+
+                List<StreamItem> episodeStreams = await CollectStreamsFromPageAsync(episodeHtml, episodeUrl, title, diagnostics, cancellationToken);
+                diagnostics.Add($"epPage url={Shorten(episodeUrl, 120)} raw={episodeStreams.Count}");
+                foreach (StreamItem stream in episodeStreams)
+                {
+                    results.Add(AddEpisodeSuffixIfMissing(stream, request.Season, request.Episode));
+                }
+            }
+        }
+
+        List<StreamItem> deduplicated = Deduplicate(results);
+        if (isTv)
+        {
+            List<StreamItem> filtered = FilterByEpisode(deduplicated, request.Season, request.Episode, diagnostics);
+            diagnostics.Add($"totalRaw={deduplicated.Count} ep={filtered.Count}");
+            return filtered;
+        }
+
+        return deduplicated.Take(8).ToList();
+    }
+
+    private async Task<List<StreamItem>> CollectStreamsFromPageAsync(
+        string html,
+        string pageUrl,
+        string title,
         List<string> diagnostics,
         CancellationToken cancellationToken)
     {
@@ -436,16 +488,97 @@ public class ConfigurableDleSource : IVideoSource
             results.AddRange(foundInPlayer);
         }
 
-        List<StreamItem> deduplicated = Deduplicate(results);
-        if (string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase))
+        diagnostics.Add($"players={playerUrls.Count} fetched={fetchedCount} raw={results.Count}");
+        return results;
+    }
+
+    private static List<string> FindEpisodePageUrls(HtmlDocument doc, string pageUrl, int season, int episode)
+    {
+        List<string> matches = new List<string>();
+        if (!Uri.TryCreate(pageUrl, UriKind.Absolute, out Uri? baseUri))
         {
-            List<StreamItem> filtered = FilterByEpisode(deduplicated, request.Season, request.Episode, diagnostics);
-            diagnostics.Add($"players={playerUrls.Count} fetched={fetchedCount} raw={deduplicated.Count} ep={filtered.Count}");
-            return filtered;
+            return matches;
         }
 
-        diagnostics.Add($"players={playerUrls.Count} fetched={fetchedCount} raw={deduplicated.Count}");
-        return deduplicated.Take(8).ToList();
+        string[] segments = baseUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string seriesSlug = "";
+        if (segments.Length > 0)
+        {
+            seriesSlug = segments[segments.Length - 1];
+            if (seriesSlug.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+            {
+                seriesSlug = seriesSlug.Substring(0, seriesSlug.Length - 5);
+            }
+        }
+
+        HtmlNodeCollection? links = doc.DocumentNode.SelectNodes("//a[@href]");
+        if (links == null)
+        {
+            return matches;
+        }
+
+        HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        visited.Add(pageUrl);
+
+        foreach (HtmlNode link in links)
+        {
+            string rawHref = WebUtility.HtmlDecode(link.GetAttributeValue("href", "")).Trim();
+            if (string.IsNullOrWhiteSpace(rawHref) || rawHref.StartsWith('#') || rawHref.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!Uri.TryCreate(baseUri, rawHref, out Uri? candidateUri))
+            {
+                continue;
+            }
+
+            if (!string.Equals(candidateUri.Host, baseUri.Host, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string candidatePath = candidateUri.AbsolutePath;
+            if (!string.IsNullOrWhiteSpace(seriesSlug) && !candidatePath.Contains(seriesSlug, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            Match epMatch = Regex.Match(
+                candidatePath,
+                @"season[-_]?0*(\d{1,2})[-_/]+(?:episode|ep|seriya|seria)[-_]?0*(\d{1,3})(?:/|\.html|$)",
+                RegexOptions.IgnoreCase);
+
+            if (!epMatch.Success)
+            {
+                continue;
+            }
+
+            if (int.TryParse(epMatch.Groups[1].Value, out int foundSeason) &&
+                int.TryParse(epMatch.Groups[2].Value, out int foundEpisode) &&
+                foundSeason == season &&
+                foundEpisode == episode)
+            {
+                string cleanUrl = candidateUri.GetLeftPart(UriPartial.Path);
+                if (visited.Add(cleanUrl))
+                {
+                    matches.Add(cleanUrl);
+                }
+            }
+        }
+
+        return matches;
+    }
+
+    private static StreamItem AddEpisodeSuffixIfMissing(StreamItem item, int season, int episode)
+    {
+        string episodeTag = $"S{season:D2}E{episode:D2}";
+        if (item.Title.Contains(episodeTag, StringComparison.OrdinalIgnoreCase))
+        {
+            return item;
+        }
+
+        return item with { Title = $"{item.Title} • {episodeTag}" };
     }
 
     private static List<string> ExtractPlayerUrls(HtmlDocument doc, string normalizedHtml, string pageUrl)
@@ -534,6 +667,7 @@ public class ConfigurableDleSource : IVideoSource
     {
         bool anyHasEpisodeTag = false;
         List<StreamItem> exactMatches = new List<StreamItem>();
+        string episodeTag = $"S{season:D2}E{episode:D2}";
 
         foreach (StreamItem item in items)
         {
@@ -542,7 +676,11 @@ public class ConfigurableDleSource : IVideoSource
                 anyHasEpisodeTag = true;
                 if (parsedSeason == season && parsedEpisode == episode)
                 {
-                    string label = $"{item.Title} • S{season:D2}E{episode:D2}";
+                    string label = item.Title;
+                    if (!label.Contains(episodeTag, StringComparison.OrdinalIgnoreCase))
+                    {
+                        label = $"{item.Title} • {episodeTag}";
+                    }
                     exactMatches.Add(item with { Title = label });
                 }
             }
@@ -552,7 +690,7 @@ public class ConfigurableDleSource : IVideoSource
         {
             if (exactMatches.Count == 0 && items.Count > 0)
             {
-                diagnostics.Add($"epFilter=0/{items.Count} want=S{season:D2}E{episode:D2} sample={Shorten(items[0].Url, 120)}");
+                diagnostics.Add($"epFilter=0/{items.Count} want={episodeTag} sample={Shorten(items[0].Url, 120)}");
             }
             return exactMatches;
         }
