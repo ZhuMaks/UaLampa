@@ -26,6 +26,8 @@ public class ConfigurableDleSource : IVideoSource
     private readonly HttpClient flareClient;
     private readonly SiteSourceOptions options;
     private readonly string? flareSolverrUrl;
+    private string? lastFlareCookieHeader;
+    private string? lastFlareUserAgent;
 
     public ConfigurableDleSource(
         HttpClient httpClient,
@@ -538,7 +540,7 @@ public class ConfigurableDleSource : IVideoSource
         string origin = baseUri.GetLeftPart(UriPartial.Authority);
         string ajaxUrl = $"{origin}/engine/ajax/playlists.php?news_id={newsId}&xfield=playlist&time={unixSeconds}";
 
-        string? rawResponse = await FetchHtmlAsync(ajaxUrl, pageUrl, diagnostics, cancellationToken);
+        string? rawResponse = await FetchDleAjaxAsync(ajaxUrl, pageUrl, diagnostics, cancellationToken);
         if (string.IsNullOrWhiteSpace(rawResponse))
         {
             diagnostics.Add($"dleAjax empty url={Shorten(ajaxUrl, 120)}");
@@ -1155,6 +1157,48 @@ public class ConfigurableDleSource : IVideoSource
         return items;
     }
 
+    private async Task<string?> FetchDleAjaxAsync(
+        string ajaxUrl,
+        string referer,
+        List<string> diagnostics,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, ajaxUrl);
+            if (Uri.TryCreate(referer, UriKind.Absolute, out Uri? refererUri))
+            {
+                request.Headers.Referrer = refererUri;
+            }
+
+            request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
+            if (!string.IsNullOrWhiteSpace(lastFlareUserAgent))
+            {
+                request.Headers.UserAgent.Clear();
+                request.Headers.UserAgent.ParseAdd(lastFlareUserAgent);
+            }
+
+            if (!string.IsNullOrWhiteSpace(lastFlareCookieHeader))
+            {
+                request.Headers.TryAddWithoutValidation("Cookie", lastFlareCookieHeader);
+            }
+
+            using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                diagnostics.Add($"dleAjax http={(int)response.StatusCode}");
+                return null;
+            }
+
+            return await response.Content.ReadAsStringAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            diagnostics.Add($"dleAjax err={ex.GetType().Name}");
+            return null;
+        }
+    }
+
     private async Task<string?> FetchHtmlAsync(
         string url,
         string referer,
@@ -1224,10 +1268,35 @@ public class ConfigurableDleSource : IVideoSource
 
             string body = await response.Content.ReadAsStringAsync(cancellationToken);
             using JsonDocument doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty("solution", out JsonElement solution) &&
-                solution.TryGetProperty("response", out JsonElement htmlElement))
+            if (doc.RootElement.TryGetProperty("solution", out JsonElement solution))
             {
-                return htmlElement.GetString();
+                if (solution.TryGetProperty("userAgent", out JsonElement uaElement))
+                {
+                    lastFlareUserAgent = uaElement.GetString();
+                }
+
+                if (solution.TryGetProperty("cookies", out JsonElement cookiesElement) && cookiesElement.ValueKind == JsonValueKind.Array)
+                {
+                    List<string> cookiePairs = new List<string>();
+                    foreach (JsonElement cookie in cookiesElement.EnumerateArray())
+                    {
+                        if (cookie.TryGetProperty("name", out JsonElement nameEl) &&
+                            cookie.TryGetProperty("value", out JsonElement valEl))
+                        {
+                            cookiePairs.Add($"{nameEl.GetString()}={valEl.GetString()}");
+                        }
+                    }
+
+                    if (cookiePairs.Count > 0)
+                    {
+                        lastFlareCookieHeader = string.Join("; ", cookiePairs);
+                    }
+                }
+
+                if (solution.TryGetProperty("response", out JsonElement htmlElement))
+                {
+                    return htmlElement.GetString();
+                }
             }
 
             diagnostics.Add($"flaresolverr empty-solution url={Shorten(url, 120)}");
