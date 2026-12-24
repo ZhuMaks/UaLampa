@@ -4,6 +4,9 @@
     var STORAGE_URL_KEY = 'ualampa_backend_url';
     var STORAGE_LAST_WATCHED_KEY = 'ualampa_last_watched';
     var WATCHED_PERCENT_THRESHOLD = 90;
+    var MAX_ALT_CACHE_SIZE = 50;
+    var altTitlesCache = {};
+    var altTitlesCacheKeys = [];
 
     function getBackendUrl() {
         var saved = Lampa.Storage.get(STORAGE_URL_KEY, '');
@@ -281,6 +284,17 @@
         }
     }
 
+    function saveAltTitlesToCache(cacheKey, titles) {
+        if (!Object.prototype.hasOwnProperty.call(altTitlesCache, cacheKey)) {
+            altTitlesCacheKeys.push(cacheKey);
+            if (altTitlesCacheKeys.length > MAX_ALT_CACHE_SIZE) {
+                var oldestKey = altTitlesCacheKeys.shift();
+                delete altTitlesCache[oldestKey];
+            }
+        }
+        altTitlesCache[cacheKey] = titles;
+    }
+
     function extractAlternativeTitles(data, primaryTitle, originalTitle) {
         var list = [];
         if (data && Array.isArray(data.results)) {
@@ -340,6 +354,12 @@
             return;
         }
 
+        var cacheKey = mediaType + ':' + String(movie.id);
+        if (Object.prototype.hasOwnProperty.call(altTitlesCache, cacheKey)) {
+            finish(altTitlesCache[cacheKey]);
+            return;
+        }
+
         var endpointType = 'movie';
         if (mediaType === 'tv') {
             endpointType = 'tv';
@@ -348,13 +368,15 @@
         var url = Lampa.TMDB.api(endpointType + '/' + movie.id + '/alternative_titles?api_key=' + Lampa.TMDB.key());
         timerId = setTimeout(function () {
             finish([]);
-        }, 3000);
+        }, 1200);
 
         try {
             var network = new Lampa.Reguest();
-            network.timeout(2500);
+            network.timeout(1000);
             network.silent(url, function (data) {
-                finish(extractAlternativeTitles(data, primaryTitle, originalTitle));
+                var parsed = extractAlternativeTitles(data, primaryTitle, originalTitle);
+                saveAltTitlesToCache(cacheKey, parsed);
+                finish(parsed);
             }, function () {
                 finish([]);
             });
@@ -363,8 +385,124 @@
         }
     }
 
+    function formatSlowSourcesLabel(slowSources) {
+        if (!Array.isArray(slowSources) || slowSources.length === 0) {
+            return '';
+        }
+        return slowSources.join(', ');
+    }
+
+    function buildUniqueNewStreams(existingStreams, incomingStreams) {
+        var seenUrls = {};
+        var i = 0;
+
+        for (i = 0; i < existingStreams.length; i++) {
+            seenUrls[String(existingStreams[i].url || '').toLowerCase()] = true;
+        }
+
+        var added = [];
+        for (i = 0; i < incomingStreams.length; i++) {
+            var urlKey = String(incomingStreams[i].url || '').toLowerCase();
+            if (!urlKey || seenUrls[urlKey]) {
+                continue;
+            }
+            seenUrls[urlKey] = true;
+            added.push(incomingStreams[i]);
+        }
+
+        return added;
+    }
+
+    function showStreamsSelect(baseUrl, movie, isSeries, season, episode, title, fullQuery, streams, slowSources, allowSlowSearch) {
+        var timeline = getTimelineView(movie, isSeries, season, episode);
+        var statusLabel = formatTimelineLabel(timeline);
+        var items = streams.map(function (stream) {
+            var subtitle = stream.voiceLabel + ' — ' + stream.title;
+            if (statusLabel) {
+                subtitle = subtitle + ' • ' + statusLabel;
+            }
+            return {
+                title: stream.source + ' • ' + stream.quality,
+                subtitle: subtitle,
+                stream: stream
+            };
+        });
+
+        var slowLabel = formatSlowSourcesLabel(slowSources);
+        if (allowSlowSearch && slowLabel) {
+            items.push({
+                title: 'Дошукати на ' + slowLabel,
+                subtitle: 'Повільний пошук — може зайняти 10–30 с',
+                isSlowSearch: true
+            });
+        }
+
+        var selectTitle = 'Вибір потоку (UA)';
+        if (isSeries) {
+            selectTitle = 'S' + padTwoDigits(season) + 'E' + padTwoDigits(episode) + ' — Вибір потоку (UA)';
+        }
+
+        Lampa.Select.show({
+            title: selectTitle,
+            items: items,
+            onSelect: function (selected) {
+                if (selected.isSlowSearch) {
+                    fetchSlowStreams(baseUrl, movie, isSeries, season, episode, title, fullQuery, streams, slowSources);
+                    return;
+                }
+                playSelectedStream(movie, isSeries, season, episode, selected.stream, title);
+            },
+            onBack: function () {
+                if (isSeries) {
+                    openEpisodePicker(movie, season);
+                } else {
+                    Lampa.Controller.toggle('full_start');
+                }
+            }
+        });
+    }
+
+    function fetchSlowStreams(baseUrl, movie, isSeries, season, episode, title, fullQuery, existingStreams, slowSources) {
+        var slowLabel = formatSlowSourcesLabel(slowSources);
+        Lampa.Noty.show('Пошук на ' + slowLabel + '...');
+
+        fetch(baseUrl + '/api/search' + fullQuery + '&mode=slow')
+            .then(function (response) {
+                if (!response.ok) {
+                    throw new Error('HTTP ' + response.status);
+                }
+                return response.json();
+            })
+            .then(function (data) {
+                var incoming = data.streams || [];
+                var newStreams = buildUniqueNewStreams(existingStreams, incoming);
+                if (newStreams.length > 0) {
+                    Lampa.Noty.show('Знайдено ще ' + String(newStreams.length) + ' на ' + slowLabel);
+                    var merged = newStreams.concat(existingStreams);
+                    showStreamsSelect(baseUrl, movie, isSeries, season, episode, title, fullQuery, merged, slowSources, false);
+                    return;
+                }
+
+                if (existingStreams.length > 0) {
+                    Lampa.Noty.show('На ' + slowLabel + ' додаткових потоків не знайдено');
+                    showStreamsSelect(baseUrl, movie, isSeries, season, episode, title, fullQuery, existingStreams, slowSources, false);
+                    return;
+                }
+
+                Lampa.Noty.show('Українських потоків не знайдено');
+            })
+            .catch(function () {
+                if (existingStreams.length > 0) {
+                    Lampa.Noty.show('Помилка пошуку на ' + slowLabel);
+                    showStreamsSelect(baseUrl, movie, isSeries, season, episode, title, fullQuery, existingStreams, slowSources, true);
+                    return;
+                }
+                Lampa.Noty.show('Помилка підключення до ' + baseUrl);
+            });
+    }
+
     function sendBackendSearch(baseUrl, movie, isSeries, season, episode, title, query) {
-        fetch(baseUrl + '/api/search' + query)
+        fetch(baseUrl + '/api/search' + query + '&mode=fast')
             .then(function (response) {
                 if (!response.ok) {
                     throw new Error('HTTP ' + response.status);
@@ -373,44 +511,24 @@
             })
             .then(function (data) {
                 var streams = data.streams || [];
+                var slowSources = [];
+                if (Array.isArray(data.slowSources)) {
+                    slowSources = data.slowSources;
+                }
+
                 if (streams.length === 0) {
+                    var slowLabel = formatSlowSourcesLabel(slowSources);
+                    if (slowLabel) {
+                        Lampa.Noty.show('Швидкі сайти порожні. Пошук на ' + slowLabel + '...');
+                        fetchSlowStreams(baseUrl, movie, isSeries, season, episode, title, query, [], slowSources);
+                        return;
+                    }
                     Lampa.Noty.show('Українських потоків не знайдено');
                     return;
                 }
 
-                var timeline = getTimelineView(movie, isSeries, season, episode);
-                var statusLabel = formatTimelineLabel(timeline);
-                var items = streams.map(function (stream) {
-                    var subtitle = stream.voiceLabel + ' — ' + stream.title;
-                    if (statusLabel) {
-                        subtitle = subtitle + ' • ' + statusLabel;
-                    }
-                    return {
-                        title: stream.source + ' • ' + stream.quality,
-                        subtitle: subtitle,
-                        stream: stream
-                    };
-                });
-
-                var selectTitle = 'Вибір потоку (UA)';
-                if (isSeries) {
-                    selectTitle = 'S' + padTwoDigits(season) + 'E' + padTwoDigits(episode) + ' — Вибір потоку (UA)';
-                }
-
-                Lampa.Select.show({
-                    title: selectTitle,
-                    items: items,
-                    onSelect: function (selected) {
-                        playSelectedStream(movie, isSeries, season, episode, selected.stream, title);
-                    },
-                    onBack: function () {
-                        if (isSeries) {
-                            openEpisodePicker(movie, season);
-                        } else {
-                            Lampa.Controller.toggle('full_start');
-                        }
-                    }
-                });
+                var allowSlowSearch = slowSources.length > 0;
+                showStreamsSelect(baseUrl, movie, isSeries, season, episode, title, query, streams, slowSources, allowSlowSearch);
             })
             .catch(function () {
                 Lampa.Noty.show('Помилка підключення до ' + baseUrl);

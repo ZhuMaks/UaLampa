@@ -11,6 +11,8 @@ namespace UaLampa.Api.Sources;
 
 public class ConfigurableDleSource : IVideoSource
 {
+    private const int MaxConcurrentPlayerRequests = 4;
+
     private static readonly string[] ExtraTitlePenalties =
     [
         "el camino", "ель каміно", "эль камино", "міні епізоди", "мини эпизоды",
@@ -61,11 +63,15 @@ public class ConfigurableDleSource : IVideoSource
             queries = queries.Take(4).ToList();
         }
 
+        HashSet<string> visitedMovieUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (string rawMirror in options.Mirrors)
         {
             string mirror = rawMirror.TrimEnd('/');
             foreach (string query in queries)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 string searchUrl = mirror + options.SearchPath.Replace("{query}", Uri.EscapeDataString(query));
                 string? searchHtml = await FetchHtmlAsync(searchUrl, mirror + "/", diagnostics, cancellationToken);
                 if (string.IsNullOrWhiteSpace(searchHtml))
@@ -76,23 +82,50 @@ public class ConfigurableDleSource : IVideoSource
                 List<(string Url, string Title, int Score)> matches = FindMatches(searchHtml, mirror, query, request);
                 diagnostics.Add($"{mirror} query='{query}' matches={matches.Count}");
 
+                List<(string Url, string Title, int Score)> pendingMatches = new List<(string Url, string Title, int Score)>();
                 foreach ((string movieUrl, string movieTitle, int score) in matches.Take(2))
                 {
-                    string? movieHtml = await FetchHtmlAsync(movieUrl, searchUrl, diagnostics, cancellationToken);
-                    if (string.IsNullOrWhiteSpace(movieHtml))
+                    if (!visitedMovieUrls.Add(movieUrl))
                     {
-                        diagnostics.Add($"pick score={score} url={movieUrl} html=empty");
+                        diagnostics.Add($"skip duplicate url={movieUrl}");
                         continue;
                     }
 
-                    List<StreamItem> extracted = await ExtractStreamsAsync(movieHtml, movieUrl, movieTitle, request, diagnostics, cancellationToken);
-                    List<StreamItem> uaOnly = UkrainianAudioFilter.FilterList(extracted, siteIsUkrainianFirst: true);
-                    diagnostics.Add($"pick score={score} url={movieUrl} extracted={extracted.Count} ua={uaOnly.Count}");
-                    collected.AddRange(uaOnly);
+                    pendingMatches.Add((movieUrl, movieTitle, score));
+                }
 
-                    if (options.RequiresFlareSolverr && collected.Count > 0)
+                if (!options.RequiresFlareSolverr && pendingMatches.Count > 1)
+                {
+                    Task<(List<StreamItem> Streams, List<string> Diagnostics)>[] matchTasks = pendingMatches
+                        .Select(match => FetchAndExtractMatchAsync(match.Url, match.Title, match.Score, searchUrl, request, cancellationToken))
+                        .ToArray();
+
+                    (List<StreamItem> Streams, List<string> Diagnostics)[] matchResults = await Task.WhenAll(matchTasks);
+                    foreach ((List<StreamItem> Streams, List<string> Diagnostics) matchResult in matchResults)
                     {
-                        break;
+                        diagnostics.AddRange(matchResult.Diagnostics);
+                        collected.AddRange(matchResult.Streams);
+                    }
+                }
+                else
+                {
+                    foreach ((string movieUrl, string movieTitle, int score) in pendingMatches)
+                    {
+                        (List<StreamItem> Streams, List<string> Diagnostics) matchResult = await FetchAndExtractMatchAsync(
+                            movieUrl,
+                            movieTitle,
+                            score,
+                            searchUrl,
+                            request,
+                            cancellationToken);
+
+                        diagnostics.AddRange(matchResult.Diagnostics);
+                        collected.AddRange(matchResult.Streams);
+
+                        if (options.RequiresFlareSolverr && collected.Count > 0)
+                        {
+                            break;
+                        }
                     }
                 }
 
@@ -104,6 +137,28 @@ public class ConfigurableDleSource : IVideoSource
         }
 
         return new SourceSearchResult(Name, true, collected, diagnostics);
+    }
+
+    private async Task<(List<StreamItem> Streams, List<string> Diagnostics)> FetchAndExtractMatchAsync(
+        string movieUrl,
+        string movieTitle,
+        int score,
+        string searchUrl,
+        MediaRequest request,
+        CancellationToken cancellationToken)
+    {
+        List<string> localDiagnostics = new List<string>();
+        string? movieHtml = await FetchHtmlAsync(movieUrl, searchUrl, localDiagnostics, cancellationToken);
+        if (string.IsNullOrWhiteSpace(movieHtml))
+        {
+            localDiagnostics.Add($"pick score={score} url={movieUrl} html=empty");
+            return (new List<StreamItem>(), localDiagnostics);
+        }
+
+        List<StreamItem> extracted = await ExtractStreamsAsync(movieHtml, movieUrl, movieTitle, request, localDiagnostics, cancellationToken);
+        List<StreamItem> uaOnly = UkrainianAudioFilter.FilterList(extracted, siteIsUkrainianFirst: true);
+        localDiagnostics.Add($"pick score={score} url={movieUrl} extracted={extracted.Count} ua={uaOnly.Count}");
+        return (uaOnly, localDiagnostics);
     }
 
     protected virtual List<(string Url, string Title, int Score)> FindMatches(
@@ -433,20 +488,49 @@ public class ConfigurableDleSource : IVideoSource
             List<string> episodePages = FindEpisodePageUrls(doc, pageUrl, request.Season, request.Episode);
             diagnostics.Add($"epPages={episodePages.Count}");
 
-            foreach (string episodeUrl in episodePages.Take(2))
+            List<string> selectedEpisodePages = episodePages.Take(2).ToList();
+            if (!options.RequiresFlareSolverr && selectedEpisodePages.Count > 1)
             {
-                string? episodeHtml = await FetchHtmlAsync(episodeUrl, pageUrl, diagnostics, cancellationToken);
-                if (string.IsNullOrWhiteSpace(episodeHtml))
-                {
-                    diagnostics.Add($"epPage empty url={Shorten(episodeUrl, 120)}");
-                    continue;
-                }
+                Task<(string Url, List<StreamItem> Streams, List<string> Diagnostics, bool IsEmpty)>[] epTasks = selectedEpisodePages
+                    .Select(episodeUrl => FetchAndCollectEpisodePageAsync(episodeUrl, pageUrl, title, request, cancellationToken))
+                    .ToArray();
 
-                List<StreamItem> episodeStreams = await CollectStreamsFromPageAsync(episodeHtml, episodeUrl, title, request, diagnostics, cancellationToken);
-                diagnostics.Add($"epPage url={Shorten(episodeUrl, 120)} raw={episodeStreams.Count}");
-                foreach (StreamItem stream in episodeStreams)
+                (string Url, List<StreamItem> Streams, List<string> Diagnostics, bool IsEmpty)[] epResults = await Task.WhenAll(epTasks);
+                foreach ((string Url, List<StreamItem> Streams, List<string> Diagnostics, bool IsEmpty) epResult in epResults)
                 {
-                    results.Add(AddEpisodeSuffixIfMissing(stream, request.Season, request.Episode));
+                    diagnostics.AddRange(epResult.Diagnostics);
+                    if (epResult.IsEmpty)
+                    {
+                        diagnostics.Add($"epPage empty url={Shorten(epResult.Url, 120)}");
+                        continue;
+                    }
+
+                    diagnostics.Add($"epPage url={Shorten(epResult.Url, 120)} raw={epResult.Streams.Count}");
+                    foreach (StreamItem stream in epResult.Streams)
+                    {
+                        results.Add(AddEpisodeSuffixIfMissing(stream, request.Season, request.Episode));
+                    }
+                }
+            }
+            else
+            {
+                foreach (string episodeUrl in selectedEpisodePages)
+                {
+                    (string Url, List<StreamItem> Streams, List<string> Diagnostics, bool IsEmpty) epResult =
+                        await FetchAndCollectEpisodePageAsync(episodeUrl, pageUrl, title, request, cancellationToken);
+
+                    diagnostics.AddRange(epResult.Diagnostics);
+                    if (epResult.IsEmpty)
+                    {
+                        diagnostics.Add($"epPage empty url={Shorten(epResult.Url, 120)}");
+                        continue;
+                    }
+
+                    diagnostics.Add($"epPage url={Shorten(epResult.Url, 120)} raw={epResult.Streams.Count}");
+                    foreach (StreamItem stream in epResult.Streams)
+                    {
+                        results.Add(AddEpisodeSuffixIfMissing(stream, request.Season, request.Episode));
+                    }
                 }
             }
 
@@ -466,6 +550,24 @@ public class ConfigurableDleSource : IVideoSource
         }
 
         return deduplicated.Take(8).ToList();
+    }
+
+    private async Task<(string Url, List<StreamItem> Streams, List<string> Diagnostics, bool IsEmpty)> FetchAndCollectEpisodePageAsync(
+        string episodeUrl,
+        string pageUrl,
+        string title,
+        MediaRequest request,
+        CancellationToken cancellationToken)
+    {
+        List<string> localDiagnostics = new List<string>();
+        string? episodeHtml = await FetchHtmlAsync(episodeUrl, pageUrl, localDiagnostics, cancellationToken);
+        if (string.IsNullOrWhiteSpace(episodeHtml))
+        {
+            return (episodeUrl, new List<StreamItem>(), localDiagnostics, true);
+        }
+
+        List<StreamItem> episodeStreams = await CollectStreamsFromPageAsync(episodeHtml, episodeUrl, title, request, localDiagnostics, cancellationToken);
+        return (episodeUrl, episodeStreams, localDiagnostics, false);
     }
 
     private async Task<List<StreamItem>> CollectStreamsFromPageAsync(
@@ -495,11 +597,15 @@ public class ConfigurableDleSource : IVideoSource
 
         List<string> playerUrls = ExtractPlayerUrls(doc, normalized, pageUrl, visited);
         int maxPlayers = GetMaxPlayersLimit();
+        List<string> selectedPlayers = playerUrls.Take(maxPlayers).ToList();
+
+        List<(string Url, string? Html, List<string> Diagnostics)> fetchedPlayers =
+            await FetchUrlsWithLimitAsync(selectedPlayers, pageUrl, cancellationToken);
 
         int fetchedCount = 0;
-        foreach (string playerUrl in playerUrls.Take(maxPlayers))
+        foreach ((string playerUrl, string? playerHtml, List<string> localDiagnostics) in fetchedPlayers)
         {
-            string? playerHtml = await FetchHtmlAsync(playerUrl, pageUrl, diagnostics, cancellationToken);
+            diagnostics.AddRange(localDiagnostics);
             if (string.IsNullOrWhiteSpace(playerHtml))
             {
                 diagnostics.Add($"player empty url={Shorten(playerUrl, 120)}");
@@ -576,9 +682,13 @@ public class ConfigurableDleSource : IVideoSource
         diagnostics.Add($"dleAjax entries=0 fallbackPlayers={fallbackPlayers.Count}");
         diagnostics.Add($"dleAjax sample={Shorten(NormalizeWhitespace(playlistHtml), 200)}");
 
-        foreach (string playerUrl in fallbackPlayers.Take(GetMaxPlayersLimit()))
+        List<string> selectedFallbacks = fallbackPlayers.Take(GetMaxPlayersLimit()).ToList();
+        List<(string Url, string? Html, List<string> Diagnostics)> fetchedFallbacks =
+            await FetchUrlsWithLimitAsync(selectedFallbacks, pageUrl, cancellationToken);
+
+        foreach ((string playerUrl, string? playerHtml, List<string> localDiagnostics) in fetchedFallbacks)
         {
-            string? playerHtml = await FetchHtmlAsync(playerUrl, pageUrl, diagnostics, cancellationToken);
+            diagnostics.AddRange(localDiagnostics);
             if (string.IsNullOrWhiteSpace(playerHtml))
             {
                 continue;
@@ -620,6 +730,7 @@ public class ConfigurableDleSource : IVideoSource
         diagnostics.Add($"{tag} entries={entries.Count} selected={entriesToFetch.Count}");
         int maxPlayers = GetMaxPlayersLimit();
 
+        List<(string Url, string Label, string VoiceLabel)> remoteEntries = new List<(string Url, string Label, string VoiceLabel)>();
         foreach ((string entryUrl, string entryLabel) in entriesToFetch.Take(maxPlayers))
         {
             string voiceLabel = "Українська";
@@ -647,7 +758,20 @@ public class ConfigurableDleSource : IVideoSource
                 continue;
             }
 
-            string? playerHtml = await FetchHtmlAsync(entryUrl, pageUrl, diagnostics, cancellationToken);
+            remoteEntries.Add((entryUrl, entryLabel, voiceLabel));
+        }
+
+        List<string> remoteUrls = remoteEntries.Select(entry => entry.Url).ToList();
+        List<(string Url, string? Html, List<string> Diagnostics)> fetchedEntries =
+            await FetchUrlsWithLimitAsync(remoteUrls, pageUrl, cancellationToken);
+
+        for (int i = 0; i < fetchedEntries.Count; i++)
+        {
+            (string entryUrl, string? playerHtml, List<string> localDiagnostics) = fetchedEntries[i];
+            string entryLabel = remoteEntries[i].Label;
+            string voiceLabel = remoteEntries[i].VoiceLabel;
+
+            diagnostics.AddRange(localDiagnostics);
             if (string.IsNullOrWhiteSpace(playerHtml))
             {
                 diagnostics.Add($"{tag} empty url={Shorten(entryUrl, 120)}");
@@ -673,6 +797,76 @@ public class ConfigurableDleSource : IVideoSource
         }
 
         return results;
+    }
+
+    private async Task<List<(string Url, string? Html, List<string> Diagnostics)>> FetchUrlsWithLimitAsync(
+        List<string> urls,
+        string referer,
+        CancellationToken cancellationToken)
+    {
+        if (urls.Count == 0)
+        {
+            return new List<(string Url, string? Html, List<string> Diagnostics)>();
+        }
+
+        if (urls.Count == 1)
+        {
+            List<string> singleDiagnostics = new List<string>();
+            string? singleHtml = await FetchHtmlAsync(urls[0], referer, singleDiagnostics, cancellationToken);
+            return new List<(string Url, string? Html, List<string> Diagnostics)>
+            {
+                (urls[0], singleHtml, singleDiagnostics)
+            };
+        }
+
+        bool runSequential = options.RequiresFlareSolverr;
+        if (runSequential)
+        {
+            bool allKnownPlayers = urls.All(IsKnownPlayerHost);
+            if (allKnownPlayers)
+            {
+                runSequential = false;
+            }
+        }
+
+        if (runSequential)
+        {
+            List<(string Url, string? Html, List<string> Diagnostics)> sequentialResults = new List<(string Url, string? Html, List<string> Diagnostics)>();
+            foreach (string url in urls)
+            {
+                List<string> localDiagnostics = new List<string>();
+                string? html = await FetchHtmlAsync(url, referer, localDiagnostics, cancellationToken);
+                sequentialResults.Add((url, html, localDiagnostics));
+            }
+            return sequentialResults;
+        }
+
+        using SemaphoreSlim gate = new SemaphoreSlim(MaxConcurrentPlayerRequests, MaxConcurrentPlayerRequests);
+        Task<(string Url, string? Html, List<string> Diagnostics)>[] tasks = urls
+            .Select(url => FetchSingleUrlGatedAsync(url, referer, gate, cancellationToken))
+            .ToArray();
+
+        (string Url, string? Html, List<string> Diagnostics)[] completed = await Task.WhenAll(tasks);
+        return completed.ToList();
+    }
+
+    private async Task<(string Url, string? Html, List<string> Diagnostics)> FetchSingleUrlGatedAsync(
+        string url,
+        string referer,
+        SemaphoreSlim gate,
+        CancellationToken cancellationToken)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            List<string> localDiagnostics = new List<string>();
+            string? html = await FetchHtmlAsync(url, referer, localDiagnostics, cancellationToken);
+            return (url, html, localDiagnostics);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private static List<(string Url, string Label)> ExtractPlaylistEntries(
@@ -838,6 +1032,26 @@ public class ConfigurableDleSource : IVideoSource
         return null;
     }
 
+    private static bool IsKnownPlayerHost(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+
+        string host = uri.Host;
+        foreach (string knownHost in KnownPlayerHosts)
+        {
+            if (host.Equals(knownHost, StringComparison.OrdinalIgnoreCase) ||
+                host.EndsWith("." + knownHost, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsKnownPlayerOrMediaUrl(string url)
     {
         if (IsDirectMediaUrl(url))
@@ -845,15 +1059,7 @@ public class ConfigurableDleSource : IVideoSource
             return true;
         }
 
-        foreach (string host in KnownPlayerHosts)
-        {
-            if (url.Contains(host, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return IsKnownPlayerHost(url);
     }
 
     private static bool IsDirectMediaUrl(string url)
@@ -1198,6 +1404,10 @@ public class ConfigurableDleSource : IVideoSource
 
             return await response.Content.ReadAsStringAsync(cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             diagnostics.Add($"dleAjax err={ex.GetType().Name}");
@@ -1213,9 +1423,28 @@ public class ConfigurableDleSource : IVideoSource
     {
         if (options.RequiresFlareSolverr && !string.IsNullOrWhiteSpace(flareSolverrUrl))
         {
+            if (IsKnownPlayerHost(url))
+            {
+                string? directHtml = await FetchDirectHtmlAsync(url, referer, diagnostics, cancellationToken, fallbackToFlareOn403: false);
+                if (!string.IsNullOrWhiteSpace(directHtml))
+                {
+                    return directHtml;
+                }
+            }
+
             return await FetchWithFlareSolverrAsync(url, diagnostics, cancellationToken);
         }
 
+        return await FetchDirectHtmlAsync(url, referer, diagnostics, cancellationToken, fallbackToFlareOn403: true);
+    }
+
+    private async Task<string?> FetchDirectHtmlAsync(
+        string url,
+        string referer,
+        List<string> diagnostics,
+        CancellationToken cancellationToken,
+        bool fallbackToFlareOn403)
+    {
         try
         {
             using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url);
@@ -1233,7 +1462,7 @@ public class ConfigurableDleSource : IVideoSource
             if (!response.IsSuccessStatusCode)
             {
                 diagnostics.Add($"{url} status={(int)response.StatusCode}");
-                if ((int)response.StatusCode == 403 && !string.IsNullOrWhiteSpace(flareSolverrUrl))
+                if (fallbackToFlareOn403 && (int)response.StatusCode == 403 && !string.IsNullOrWhiteSpace(flareSolverrUrl))
                 {
                     return await FetchWithFlareSolverrAsync(url, diagnostics, cancellationToken);
                 }
@@ -1241,6 +1470,10 @@ public class ConfigurableDleSource : IVideoSource
             }
 
             return await response.Content.ReadAsStringAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1307,6 +1540,10 @@ public class ConfigurableDleSource : IVideoSource
 
             diagnostics.Add($"flaresolverr empty-solution url={Shorten(url, 120)}");
             return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.Caching.Memory;
 using UaLampa.Api.Models;
 using UaLampa.Api.Options;
 using UaLampa.Api.Services;
@@ -13,6 +14,8 @@ if (string.IsNullOrWhiteSpace(port))
     port = "5000";
 }
 builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+
+builder.Services.AddMemoryCache();
 
 builder.Services.AddCors(options =>
 {
@@ -36,7 +39,7 @@ if (string.IsNullOrWhiteSpace(flareSolverrUrl))
 
 builder.Services.AddHttpClient("Scraper", client =>
 {
-    client.Timeout = TimeSpan.FromSeconds(15);
+    client.Timeout = TimeSpan.FromSeconds(8);
     client.DefaultRequestHeaders.UserAgent.ParseAdd(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("uk-UA,uk;q=0.9,en;q=0.7");
@@ -63,10 +66,19 @@ builder.Services.AddHttpClient("StreamProxy", client =>
     AllowAutoRedirect = true
 });
 
+HashSet<string> slowSourceNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 AppSourcesSection sourcesSection = builder.Configuration.GetSection("Sources").Get<AppSourcesSection>() ?? new AppSourcesSection();
 foreach (SiteSourceOptions siteOptions in sourcesSection.Sites)
 {
     SiteSourceOptions captured = siteOptions;
+    if (captured.Enabled &&
+        captured.Mirrors.Length > 0 &&
+        captured.RequiresFlareSolverr &&
+        !string.IsNullOrWhiteSpace(flareSolverrUrl))
+    {
+        slowSourceNames.Add(captured.Name);
+    }
+
     builder.Services.AddTransient<IVideoSource>(serviceProvider =>
     {
         IHttpClientFactory factory = serviceProvider.GetRequiredService<IHttpClientFactory>();
@@ -77,6 +89,8 @@ foreach (SiteSourceOptions siteOptions in sourcesSection.Sites)
             flareSolverrUrl);
     });
 }
+
+List<string> slowSourcesList = slowSourceNames.ToList();
 
 WebApplication app = builder.Build();
 app.UseCors();
@@ -92,6 +106,7 @@ app.MapGet("/api/health", (IEnumerable<IVideoSource> sources) =>
     {
         status = "ok",
         enabledSources = enabledNames,
+        slowSources = slowSourcesList,
         flareSolverrEnabled = !string.IsNullOrWhiteSpace(flareSolverrUrl)
     });
 });
@@ -106,8 +121,10 @@ app.MapGet("/api/search", async (
     int? episode,
     string? tmdbId,
     string? imdbId,
+    string? mode,
     HttpContext httpContext,
     IEnumerable<IVideoSource> sources,
+    IMemoryCache memoryCache,
     CancellationToken cancellationToken) =>
 {
     if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(original))
@@ -120,6 +137,8 @@ app.MapGet("/api/search", async (
     {
         normalizedType = "tv";
     }
+
+    string normalizedMode = NormalizeSearchMode(mode);
 
     MediaRequest request = new MediaRequest
     {
@@ -135,18 +154,69 @@ app.MapGet("/api/search", async (
     };
 
     string proxyBase = StreamProxyHelper.BuildBaseUrl(httpContext, configuredPublicBase);
-    IEnumerable<Task<SourceSearchResult>> tasks = sources
-        .Where(source => source.IsEnabled)
-        .Select(source => source.SearchAsync(request, cancellationToken));
+    string cacheKey = BuildSearchCacheKey(normalizedMode, request);
+
+    if (memoryCache.TryGetValue(cacheKey, out List<StreamItem>? cachedItems) && cachedItems != null)
+    {
+        List<PublicStreamItem> cachedStreams = cachedItems
+            .Select(item => StreamProxyHelper.ToPublic(item, proxyBase))
+            .ToList();
+
+        return Results.Ok(new
+        {
+            streams = cachedStreams,
+            slowSources = slowSourcesList,
+            mode = normalizedMode,
+            cached = true
+        });
+    }
+
+    List<IVideoSource> selectedSources = SelectSourcesForMode(sources, slowSourceNames, normalizedMode);
+    if (selectedSources.Count == 0)
+    {
+        return Results.Ok(new
+        {
+            streams = new List<PublicStreamItem>(),
+            slowSources = slowSourcesList,
+            mode = normalizedMode,
+            cached = false
+        });
+    }
+
+    Task<SourceSearchResult>[] tasks = selectedSources
+        .Select(source => RunSourceWithTimeoutAsync(source, request, slowSourceNames.Contains(source.Name), cancellationToken))
+        .ToArray();
 
     SourceSearchResult[] results = await Task.WhenAll(tasks);
-    List<PublicStreamItem> streams = results
+    List<StreamItem> uniqueItems = results
         .SelectMany(result => result.Streams)
         .GroupBy(item => item.Url, StringComparer.OrdinalIgnoreCase)
-        .Select(group => StreamProxyHelper.ToPublic(group.First(), proxyBase))
+        .Select(group => group.First())
         .ToList();
 
-    return Results.Ok(new { streams });
+    bool allSucceeded = results.All(result => result.Success);
+    if (uniqueItems.Count > 0 && !cancellationToken.IsCancellationRequested)
+    {
+        TimeSpan cacheDuration = TimeSpan.FromMinutes(15);
+        if (!allSucceeded)
+        {
+            cacheDuration = TimeSpan.FromMinutes(3);
+        }
+
+        memoryCache.Set(cacheKey, uniqueItems, cacheDuration);
+    }
+
+    List<PublicStreamItem> streams = uniqueItems
+        .Select(item => StreamProxyHelper.ToPublic(item, proxyBase))
+        .ToList();
+
+    return Results.Ok(new
+    {
+        streams,
+        slowSources = slowSourcesList,
+        mode = normalizedMode,
+        cached = false
+    });
 });
 
 app.MapGet("/api/debug", async (
@@ -157,6 +227,7 @@ app.MapGet("/api/debug", async (
     string? type,
     int? season,
     int? episode,
+    string? mode,
     IEnumerable<IVideoSource> sources,
     CancellationToken cancellationToken) =>
 {
@@ -165,6 +236,8 @@ app.MapGet("/api/debug", async (
     {
         normalizedType = "tv";
     }
+
+    string normalizedMode = NormalizeSearchMode(mode);
 
     MediaRequest request = new MediaRequest
     {
@@ -177,10 +250,11 @@ app.MapGet("/api/debug", async (
         Episode = Math.Max(1, episode ?? 1)
     };
 
+    List<IVideoSource> selectedSources = SelectDebugSourcesForMode(sources, slowSourceNames, normalizedMode);
     SourceSearchResult[] results = await Task.WhenAll(
-        sources.Select(source => source.SearchAsync(request, cancellationToken)));
+        selectedSources.Select(source => RunSourceWithTimeoutAsync(source, request, slowSourceNames.Contains(source.Name), cancellationToken)));
 
-    return Results.Ok(new { results });
+    return Results.Ok(new { mode = normalizedMode, slowSources = slowSourcesList, results });
 });
 
 app.MapGet("/api/proxy", async (
@@ -267,6 +341,135 @@ app.MapGet("/api/proxy", async (
 });
 
 app.Run();
+
+static string NormalizeSearchMode(string? mode)
+{
+    if (string.Equals(mode, "fast", StringComparison.OrdinalIgnoreCase))
+    {
+        return "fast";
+    }
+
+    if (string.Equals(mode, "slow", StringComparison.OrdinalIgnoreCase))
+    {
+        return "slow";
+    }
+
+    return "all";
+}
+
+static List<IVideoSource> SelectSourcesForMode(
+    IEnumerable<IVideoSource> sources,
+    HashSet<string> slowSourceNames,
+    string mode)
+{
+    List<IVideoSource> selected = new List<IVideoSource>();
+    foreach (IVideoSource source in sources)
+    {
+        if (!source.IsEnabled)
+        {
+            continue;
+        }
+
+        bool isSlow = slowSourceNames.Contains(source.Name);
+        if (string.Equals(mode, "fast", StringComparison.Ordinal) && isSlow)
+        {
+            continue;
+        }
+
+        if (string.Equals(mode, "slow", StringComparison.Ordinal) && !isSlow)
+        {
+            continue;
+        }
+
+        selected.Add(source);
+    }
+
+    return selected;
+}
+
+static List<IVideoSource> SelectDebugSourcesForMode(
+    IEnumerable<IVideoSource> sources,
+    HashSet<string> slowSourceNames,
+    string mode)
+{
+    List<IVideoSource> selected = new List<IVideoSource>();
+    foreach (IVideoSource source in sources)
+    {
+        bool isSlow = slowSourceNames.Contains(source.Name);
+        if (string.Equals(mode, "fast", StringComparison.Ordinal) && isSlow)
+        {
+            continue;
+        }
+
+        if (string.Equals(mode, "slow", StringComparison.Ordinal) && !isSlow)
+        {
+            continue;
+        }
+
+        selected.Add(source);
+    }
+
+    return selected;
+}
+
+static string BuildSearchCacheKey(string mode, MediaRequest request)
+{
+    string yearPart = "";
+    if (request.Year.HasValue)
+    {
+        yearPart = request.Year.Value.ToString();
+    }
+
+    List<string> sortedAlt = request.AlternativeTitles
+        .Select(item => item.Trim().ToLowerInvariant())
+        .Where(item => !string.IsNullOrWhiteSpace(item))
+        .OrderBy(item => item, StringComparer.Ordinal)
+        .ToList();
+
+    return string.Join(
+        "|",
+        mode,
+        request.MediaType,
+        yearPart,
+        request.Season.ToString(),
+        request.Episode.ToString(),
+        request.TmdbId ?? "",
+        request.ImdbId ?? "",
+        request.Title.Trim().ToLowerInvariant(),
+        request.OriginalTitle.Trim().ToLowerInvariant(),
+        string.Join(",", sortedAlt));
+}
+
+static async Task<SourceSearchResult> RunSourceWithTimeoutAsync(
+    IVideoSource source,
+    MediaRequest request,
+    bool isSlowSource,
+    CancellationToken requestToken)
+{
+    TimeSpan timeout = TimeSpan.FromSeconds(12);
+    if (isSlowSource)
+    {
+        timeout = TimeSpan.FromSeconds(60);
+    }
+
+    using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(requestToken);
+    timeoutSource.CancelAfter(timeout);
+
+    try
+    {
+        return await source.SearchAsync(request, timeoutSource.Token);
+    }
+    catch (OperationCanceledException) when (!requestToken.IsCancellationRequested)
+    {
+        List<string> diagnostics = new List<string> { $"timeout after {(int)timeout.TotalSeconds}s" };
+        return new SourceSearchResult(source.Name, false, new List<StreamItem>(), diagnostics);
+    }
+    catch (Exception ex)
+    {
+        List<string> diagnostics = new List<string> { $"error {ex.GetType().Name}" };
+        return new SourceSearchResult(source.Name, false, new List<StreamItem>(), diagnostics);
+    }
+}
 
 static List<string> ParseAlternativeTitles(string? rawAlt)
 {
