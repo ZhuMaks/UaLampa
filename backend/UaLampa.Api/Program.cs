@@ -99,6 +99,7 @@ app.MapGet("/api/health", (IEnumerable<IVideoSource> sources) =>
 app.MapGet("/api/search", async (
     string? title,
     string? original,
+    string? alt,
     int? year,
     string? type,
     int? season,
@@ -124,6 +125,7 @@ app.MapGet("/api/search", async (
     {
         Title = title ?? "",
         OriginalTitle = original ?? "",
+        AlternativeTitles = ParseAlternativeTitles(alt),
         Year = year,
         MediaType = normalizedType,
         Season = Math.Max(1, season ?? 1),
@@ -150,6 +152,7 @@ app.MapGet("/api/search", async (
 app.MapGet("/api/debug", async (
     string? title,
     string? original,
+    string? alt,
     int? year,
     string? type,
     int? season,
@@ -167,6 +170,7 @@ app.MapGet("/api/debug", async (
     {
         Title = title ?? "",
         OriginalTitle = original ?? "",
+        AlternativeTitles = ParseAlternativeTitles(alt),
         Year = year,
         MediaType = normalizedType,
         Season = Math.Max(1, season ?? 1),
@@ -263,6 +267,38 @@ app.MapGet("/api/proxy", async (
 });
 
 app.Run();
+
+static List<string> ParseAlternativeTitles(string? rawAlt)
+{
+    List<string> titles = new List<string>();
+    if (string.IsNullOrWhiteSpace(rawAlt))
+    {
+        return titles;
+    }
+
+    HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    string[] parts = rawAlt.Split('|', StringSplitOptions.RemoveEmptyEntries);
+    foreach (string part in parts)
+    {
+        string cleaned = Regex.Replace(part, @"\s+", " ").Trim();
+        if (cleaned.Length < 2)
+        {
+            continue;
+        }
+
+        if (seen.Add(cleaned))
+        {
+            titles.Add(cleaned);
+        }
+
+        if (titles.Count >= 8)
+        {
+            break;
+        }
+    }
+
+    return titles;
+}
 
 static string RewriteM3u8Playlist(string playlistContent, Uri baseUri, string proxyPrefix, string? referer)
 {

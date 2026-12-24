@@ -28,7 +28,7 @@
             },
             field: {
                 name: 'Адреса бекенду',
-                description: 'Наприклад: http://192.168.0.120:5000'
+                description: 'Наприклад: http://192.168.0.193:5000'
             },
             onChange: function (value) {
                 Lampa.Storage.set(STORAGE_URL_KEY, value);
@@ -37,39 +37,94 @@
         });
     }
 
-    function fetchStreams(movie, season, episode) {
-        var baseUrl = getBackendUrl();
-        if (!baseUrl) {
-            Lampa.Noty.show('Вкажіть адресу бекенду в Налаштування → UA Lampa');
+    function extractAlternativeTitles(data, primaryTitle, originalTitle) {
+        var list = [];
+        if (data && Array.isArray(data.results)) {
+            list = data.results;
+        } else if (data && Array.isArray(data.titles)) {
+            list = data.titles;
+        }
+
+        var uaTitles = [];
+        var otherTitles = [];
+        var seen = {};
+        var primaryLower = String(primaryTitle || '').trim().toLowerCase();
+        var originalLower = String(originalTitle || '').trim().toLowerCase();
+
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i];
+            if (!item || !item.title) {
+                continue;
+            }
+
+            var cleaned = String(item.title).trim();
+            var lower = cleaned.toLowerCase();
+            if (cleaned.length < 2 || lower === primaryLower || lower === originalLower || seen[lower]) {
+                continue;
+            }
+
+            if (item.iso_3166_1 === 'UA') {
+                seen[lower] = true;
+                uaTitles.push(cleaned);
+            } else if (item.iso_3166_1 === 'US' || item.iso_3166_1 === 'GB') {
+                seen[lower] = true;
+                otherTitles.push(cleaned);
+            }
+        }
+
+        return uaTitles.concat(otherTitles).slice(0, 5);
+    }
+
+    function fetchAlternativeTitles(movie, mediaType, primaryTitle, originalTitle, callback) {
+        var finished = false;
+        var timerId = null;
+
+        function finish(result) {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+            callback(result);
+        }
+
+        if (!movie || !movie.id || typeof Lampa === 'undefined' || !Lampa.TMDB || !Lampa.TMDB.api || !Lampa.TMDB.key || !Lampa.Reguest) {
+            finish([]);
             return;
         }
 
-        var isSeries = Boolean(movie.first_air_date || movie.original_name);
-        var type = 'movie';
-        if (isSeries) {
-            type = 'tv';
+        var endpointType = 'movie';
+        if (mediaType === 'tv') {
+            endpointType = 'tv';
         }
 
-        var title = movie.title || movie.name || '';
-        var original = movie.original_title || movie.original_name || '';
-        var dateValue = movie.release_date || movie.first_air_date || '';
-        var year = '';
-        if (dateValue.length >= 4) {
-            year = dateValue.slice(0, 4);
+        var url = Lampa.TMDB.api(endpointType + '/' + movie.id + '/alternative_titles?api_key=' + Lampa.TMDB.key());
+        timerId = setTimeout(function () {
+            finish([]);
+        }, 3000);
+
+        try {
+            var network = new Lampa.Reguest();
+            network.timeout(2500);
+            network.silent(url, function (data) {
+                finish(extractAlternativeTitles(data, primaryTitle, originalTitle));
+            }, function () {
+                finish([]);
+            });
+        } catch (err) {
+            finish([]);
         }
+    }
 
-        var query = '?title=' + encodeURIComponent(title) +
-            '&original=' + encodeURIComponent(original) +
-            '&year=' + encodeURIComponent(year) +
-            '&type=' + encodeURIComponent(type) +
-            '&season=' + encodeURIComponent(season) +
-            '&episode=' + encodeURIComponent(episode) +
-            '&tmdbId=' + encodeURIComponent(movie.id || '');
-
-        Lampa.Noty.show('Пошук українських потоків...');
-
+    function sendBackendSearch(baseUrl, title, query) {
         fetch(baseUrl + '/api/search' + query)
             .then(function (response) {
+                if (!response.ok) {
+                    throw new Error('HTTP ' + response.status);
+                }
                 return response.json();
             })
             .then(function (data) {
@@ -104,6 +159,46 @@
             .catch(function () {
                 Lampa.Noty.show('Помилка підключення до ' + baseUrl);
             });
+    }
+
+    function fetchStreams(movie, season, episode) {
+        var baseUrl = getBackendUrl();
+        if (!baseUrl) {
+            Lampa.Noty.show('Вкажіть адресу бекенду в Налаштування → UA Lampa');
+            return;
+        }
+
+        var isSeries = Boolean(movie.first_air_date || movie.original_name);
+        var type = 'movie';
+        if (isSeries) {
+            type = 'tv';
+        }
+
+        var title = movie.title || movie.name || '';
+        var original = movie.original_title || movie.original_name || '';
+        var dateValue = movie.release_date || movie.first_air_date || '';
+        var year = '';
+        if (dateValue.length >= 4) {
+            year = dateValue.slice(0, 4);
+        }
+
+        var query = '?title=' + encodeURIComponent(title) +
+            '&original=' + encodeURIComponent(original) +
+            '&year=' + encodeURIComponent(year) +
+            '&type=' + encodeURIComponent(type) +
+            '&season=' + encodeURIComponent(season) +
+            '&episode=' + encodeURIComponent(episode) +
+            '&tmdbId=' + encodeURIComponent(movie.id || '');
+
+        Lampa.Noty.show('Пошук українських потоків...');
+
+        fetchAlternativeTitles(movie, type, title, original, function (altTitles) {
+            var fullQuery = query;
+            if (altTitles.length > 0) {
+                fullQuery = query + '&alt=' + encodeURIComponent(altTitles.join('|'));
+            }
+            sendBackendSearch(baseUrl, title, fullQuery);
+        });
     }
 
     function openSeriesPicker(movie) {

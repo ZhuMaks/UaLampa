@@ -17,6 +17,11 @@ public class ConfigurableDleSource : IVideoSource
         "трейлер", "тизер", "документальний", "фільм про"
     ];
 
+    private static readonly string[] KnownPlayerHosts =
+    [
+        "ashdi.vip", "tortuga.wtf", "zetvideo.net", "hdvbua.pro"
+    ];
+
     private readonly HttpClient httpClient;
     private readonly HttpClient flareClient;
     private readonly SiteSourceOptions options;
@@ -49,6 +54,11 @@ public class ConfigurableDleSource : IVideoSource
         }
 
         List<string> queries = request.GetSearchQueries();
+        if (options.RequiresFlareSolverr && queries.Count > 4)
+        {
+            queries = queries.Take(4).ToList();
+        }
+
         foreach (string rawMirror in options.Mirrors)
         {
             string mirror = rawMirror.TrimEnd('/');
@@ -411,7 +421,7 @@ public class ConfigurableDleSource : IVideoSource
         List<string> diagnostics,
         CancellationToken cancellationToken)
     {
-        List<StreamItem> results = await CollectStreamsFromPageAsync(html, pageUrl, title, diagnostics, cancellationToken);
+        List<StreamItem> results = await CollectStreamsFromPageAsync(html, pageUrl, title, request, diagnostics, cancellationToken);
         bool isTv = string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase);
 
         if (isTv && results.Count == 0)
@@ -430,12 +440,18 @@ public class ConfigurableDleSource : IVideoSource
                     continue;
                 }
 
-                List<StreamItem> episodeStreams = await CollectStreamsFromPageAsync(episodeHtml, episodeUrl, title, diagnostics, cancellationToken);
+                List<StreamItem> episodeStreams = await CollectStreamsFromPageAsync(episodeHtml, episodeUrl, title, request, diagnostics, cancellationToken);
                 diagnostics.Add($"epPage url={Shorten(episodeUrl, 120)} raw={episodeStreams.Count}");
                 foreach (StreamItem stream in episodeStreams)
                 {
                     results.Add(AddEpisodeSuffixIfMissing(stream, request.Season, request.Episode));
                 }
+            }
+
+            if (episodePages.Count == 0 && results.Count == 0)
+            {
+                List<StreamItem> ajaxStreams = await TryFetchDlePlaylistStreamsAsync(pageUrl, title, request, diagnostics, cancellationToken);
+                results.AddRange(ajaxStreams);
             }
         }
 
@@ -454,6 +470,7 @@ public class ConfigurableDleSource : IVideoSource
         string html,
         string pageUrl,
         string title,
+        MediaRequest request,
         List<string> diagnostics,
         CancellationToken cancellationToken)
     {
@@ -464,12 +481,18 @@ public class ConfigurableDleSource : IVideoSource
         HtmlDocument doc = new HtmlDocument();
         doc.LoadHtml(html);
 
-        List<string> playerUrls = ExtractPlayerUrls(doc, normalized, pageUrl);
-        int maxPlayers = 10;
-        if (options.RequiresFlareSolverr)
+        HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        visited.Add(pageUrl);
+
+        List<(string Url, string Label)> inlineEntries = ExtractPlaylistEntries(doc, pageUrl, visited);
+        if (inlineEntries.Count > 0)
         {
-            maxPlayers = 4;
+            List<StreamItem> inlineStreams = await FetchPlaylistEntriesAsync(inlineEntries, pageUrl, title, request, diagnostics, "inlinePlaylist", cancellationToken);
+            results.AddRange(inlineStreams);
         }
+
+        List<string> playerUrls = ExtractPlayerUrls(doc, normalized, pageUrl, visited);
+        int maxPlayers = GetMaxPlayersLimit();
 
         int fetchedCount = 0;
         foreach (string playerUrl in playerUrls.Take(maxPlayers))
@@ -490,6 +513,346 @@ public class ConfigurableDleSource : IVideoSource
 
         diagnostics.Add($"players={playerUrls.Count} fetched={fetchedCount} raw={results.Count}");
         return results;
+    }
+
+    private async Task<List<StreamItem>> TryFetchDlePlaylistStreamsAsync(
+        string pageUrl,
+        string title,
+        MediaRequest request,
+        List<string> diagnostics,
+        CancellationToken cancellationToken)
+    {
+        List<StreamItem> results = new List<StreamItem>();
+        if (!Uri.TryCreate(pageUrl, UriKind.Absolute, out Uri? baseUri))
+        {
+            return results;
+        }
+
+        string? newsId = TryExtractNewsId(baseUri);
+        if (string.IsNullOrWhiteSpace(newsId))
+        {
+            return results;
+        }
+
+        long unixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string origin = baseUri.GetLeftPart(UriPartial.Authority);
+        string ajaxUrl = $"{origin}/engine/ajax/playlists.php?news_id={newsId}&xfield=playlist&time={unixMs}";
+
+        string? rawResponse = await FetchHtmlAsync(ajaxUrl, pageUrl, diagnostics, cancellationToken);
+        if (string.IsNullOrWhiteSpace(rawResponse))
+        {
+            diagnostics.Add($"dleAjax empty url={Shorten(ajaxUrl, 120)}");
+            return results;
+        }
+
+        string playlistHtml = UnwrapDlePlaylistHtml(rawResponse);
+        if (string.IsNullOrWhiteSpace(playlistHtml))
+        {
+            diagnostics.Add($"dleAjax no-html url={Shorten(ajaxUrl, 120)}");
+            return results;
+        }
+
+        HtmlDocument fragmentDoc = new HtmlDocument();
+        fragmentDoc.LoadHtml(playlistHtml);
+
+        HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        visited.Add(pageUrl);
+        visited.Add(ajaxUrl);
+
+        List<(string Url, string Label)> entries = ExtractPlaylistEntries(fragmentDoc, pageUrl, visited);
+        if (entries.Count > 0)
+        {
+            List<StreamItem> ajaxStreams = await FetchPlaylistEntriesAsync(entries, pageUrl, title, request, diagnostics, "dleAjax", cancellationToken);
+            results.AddRange(ajaxStreams);
+            return results;
+        }
+
+        string normalizedFragment = WebUtility.HtmlDecode(playlistHtml).Replace(@"\/", "/");
+        results.AddRange(ScanDirectMediaUrls(normalizedFragment, pageUrl, title));
+
+        List<string> fallbackPlayers = ExtractPlayerUrls(fragmentDoc, normalizedFragment, pageUrl, visited);
+        diagnostics.Add($"dleAjax entries=0 fallbackPlayers={fallbackPlayers.Count}");
+
+        foreach (string playerUrl in fallbackPlayers.Take(GetMaxPlayersLimit()))
+        {
+            string? playerHtml = await FetchHtmlAsync(playerUrl, pageUrl, diagnostics, cancellationToken);
+            if (string.IsNullOrWhiteSpace(playerHtml))
+            {
+                continue;
+            }
+
+            string playerNormalized = WebUtility.HtmlDecode(playerHtml).Replace(@"\/", "/");
+            List<StreamItem> found = ScanDirectMediaUrls(playerNormalized, playerUrl, title);
+            diagnostics.Add($"dleAjaxPlayer url={Shorten(playerUrl, 120)} raw={found.Count}");
+            results.AddRange(found);
+        }
+
+        return results;
+    }
+
+    private async Task<List<StreamItem>> FetchPlaylistEntriesAsync(
+        List<(string Url, string Label)> entries,
+        string pageUrl,
+        string title,
+        MediaRequest request,
+        List<string> diagnostics,
+        string tag,
+        CancellationToken cancellationToken)
+    {
+        List<StreamItem> results = new List<StreamItem>();
+        bool isTv = string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase);
+
+        List<(string Url, string Label)> entriesToFetch = entries;
+        bool matchedByLabel = false;
+        if (isTv)
+        {
+            List<(string Url, string Label)> filtered = FilterPlaylistEntriesByEpisode(entries, request.Season, request.Episode, out bool anyEntryHasEpisodeLabel);
+            if (anyEntryHasEpisodeLabel)
+            {
+                entriesToFetch = filtered;
+                matchedByLabel = true;
+            }
+        }
+
+        diagnostics.Add($"{tag} entries={entries.Count} selected={entriesToFetch.Count}");
+        int maxPlayers = GetMaxPlayersLimit();
+
+        foreach ((string entryUrl, string entryLabel) in entriesToFetch.Take(maxPlayers))
+        {
+            if (IsDirectMediaUrl(entryUrl))
+            {
+                string quality = DetectQuality(entryUrl);
+                bool needsProxy = entryUrl.Contains("ashdi.vip", StringComparison.OrdinalIgnoreCase);
+                StreamItem directItem = new StreamItem(Name, quality, "Українська", title, entryUrl, pageUrl, needsProxy);
+                if (isTv && matchedByLabel)
+                {
+                    directItem = AddEpisodeSuffixIfMissing(directItem, request.Season, request.Episode);
+                }
+                results.Add(directItem);
+                continue;
+            }
+
+            string? playerHtml = await FetchHtmlAsync(entryUrl, pageUrl, diagnostics, cancellationToken);
+            if (string.IsNullOrWhiteSpace(playerHtml))
+            {
+                diagnostics.Add($"{tag} empty url={Shorten(entryUrl, 120)}");
+                continue;
+            }
+
+            string playerNormalized = WebUtility.HtmlDecode(playerHtml).Replace(@"\/", "/");
+            List<StreamItem> found = ScanDirectMediaUrls(playerNormalized, entryUrl, title);
+            diagnostics.Add($"{tag} url={Shorten(entryUrl, 120)} label='{Shorten(entryLabel, 40)}' raw={found.Count}");
+
+            foreach (StreamItem stream in found)
+            {
+                if (isTv && matchedByLabel)
+                {
+                    results.Add(AddEpisodeSuffixIfMissing(stream, request.Season, request.Episode));
+                }
+                else
+                {
+                    results.Add(stream);
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static List<(string Url, string Label)> ExtractPlaylistEntries(
+        HtmlDocument doc,
+        string pageUrl,
+        HashSet<string> visited)
+    {
+        List<(string Url, string Label)> entries = new List<(string Url, string Label)>();
+        HtmlNodeCollection? nodes = doc.DocumentNode.SelectNodes("//*[@data-file]");
+        if (nodes == null)
+        {
+            return entries;
+        }
+
+        foreach (HtmlNode node in nodes)
+        {
+            string rawFile = node.GetAttributeValue("data-file", "");
+            if (!TryNormalizePlayerUrl(rawFile, pageUrl, out string normalizedUrl))
+            {
+                continue;
+            }
+
+            if (!IsKnownPlayerOrMediaUrl(normalizedUrl))
+            {
+                continue;
+            }
+
+            if (!visited.Add(normalizedUrl))
+            {
+                continue;
+            }
+
+            string label = NormalizeWhitespace(HtmlEntity.DeEntitize(node.InnerText));
+            if (string.IsNullOrWhiteSpace(label))
+            {
+                label = NormalizeWhitespace(HtmlEntity.DeEntitize(node.GetAttributeValue("title", "")));
+            }
+
+            entries.Add((normalizedUrl, label));
+        }
+
+        return entries;
+    }
+
+    private static List<(string Url, string Label)> FilterPlaylistEntriesByEpisode(
+        List<(string Url, string Label)> entries,
+        int season,
+        int episode,
+        out bool anyEntryHasEpisodeLabel)
+    {
+        anyEntryHasEpisodeLabel = false;
+        List<(string Url, string Label)> matched = new List<(string Url, string Label)>();
+
+        foreach ((string url, string label) in entries)
+        {
+            if (TryParseEpisodeFromLabel(label, out int? parsedSeason, out int parsedEpisode))
+            {
+                anyEntryHasEpisodeLabel = true;
+                bool seasonMatches = true;
+                if (parsedSeason.HasValue && parsedSeason.Value != season)
+                {
+                    seasonMatches = false;
+                }
+
+                if (seasonMatches && parsedEpisode == episode)
+                {
+                    matched.Add((url, label));
+                }
+            }
+        }
+
+        return matched;
+    }
+
+    private static bool TryParseEpisodeFromLabel(string label, out int? season, out int episode)
+    {
+        season = null;
+        episode = 0;
+
+        if (string.IsNullOrWhiteSpace(label))
+        {
+            return false;
+        }
+
+        Match seMatch = Regex.Match(label, @"(?:^|[^a-z0-9])s0*(\d{1,2})[./_\-\s]?e0*(\d{1,3})(?:$|[^a-z0-9])", RegexOptions.IgnoreCase);
+        if (seMatch.Success &&
+            int.TryParse(seMatch.Groups[1].Value, out int parsedSeason) &&
+            int.TryParse(seMatch.Groups[2].Value, out episode))
+        {
+            season = parsedSeason;
+            return true;
+        }
+
+        Match numBeforeMatch = Regex.Match(label, @"(?:^|[^0-9])0*(\d{1,3})\s*(?:сер[іи]я|еп[іи]зод|episode|ep\b)", RegexOptions.IgnoreCase);
+        if (numBeforeMatch.Success && int.TryParse(numBeforeMatch.Groups[1].Value, out episode))
+        {
+            return true;
+        }
+
+        Match numAfterMatch = Regex.Match(label, @"(?:сер[іи]я|еп[іи]зод|episode|ep)\s*#?\s*0*(\d{1,3})(?:$|[^0-9])", RegexOptions.IgnoreCase);
+        if (numAfterMatch.Success && int.TryParse(numAfterMatch.Groups[1].Value, out episode))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string UnwrapDlePlaylistHtml(string rawResponse)
+    {
+        string candidate = rawResponse.Trim();
+        HtmlDocument wrapperDoc = new HtmlDocument();
+        wrapperDoc.LoadHtml(rawResponse);
+        HtmlNode? preNode = wrapperDoc.DocumentNode.SelectSingleNode("//pre");
+        if (preNode != null)
+        {
+            candidate = HtmlEntity.DeEntitize(preNode.InnerText).Trim();
+        }
+
+        int firstBrace = candidate.IndexOf('{');
+        int lastBrace = candidate.LastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace)
+        {
+            string jsonSlice = candidate.Substring(firstBrace, lastBrace - firstBrace + 1);
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(jsonSlice);
+                if (doc.RootElement.TryGetProperty("response", out JsonElement responseProp) &&
+                    responseProp.ValueKind == JsonValueKind.String)
+                {
+                    return responseProp.GetString() ?? "";
+                }
+
+                if (doc.RootElement.TryGetProperty("html", out JsonElement htmlProp) &&
+                    htmlProp.ValueKind == JsonValueKind.String)
+                {
+                    return htmlProp.GetString() ?? "";
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return candidate;
+    }
+
+    private static string? TryExtractNewsId(Uri uri)
+    {
+        Match match = Regex.Match(uri.AbsolutePath, @"/(\d+)-[^/]+\.html$", RegexOptions.IgnoreCase);
+        if (match.Success)
+        {
+            return match.Groups[1].Value;
+        }
+
+        return null;
+    }
+
+    private static bool IsKnownPlayerOrMediaUrl(string url)
+    {
+        if (IsDirectMediaUrl(url))
+        {
+            return true;
+        }
+
+        foreach (string host in KnownPlayerHosts)
+        {
+            if (url.Contains(host, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDirectMediaUrl(string url)
+    {
+        string pathOnly = url.Split('?')[0];
+        if (pathOnly.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+            pathOnly.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private int GetMaxPlayersLimit()
+    {
+        if (options.RequiresFlareSolverr)
+        {
+            return 4;
+        }
+
+        return 10;
     }
 
     private static List<string> FindEpisodePageUrls(HtmlDocument doc, string pageUrl, int season, int episode)
@@ -581,11 +944,13 @@ public class ConfigurableDleSource : IVideoSource
         return item with { Title = $"{item.Title} • {episodeTag}" };
     }
 
-    private static List<string> ExtractPlayerUrls(HtmlDocument doc, string normalizedHtml, string pageUrl)
+    private static List<string> ExtractPlayerUrls(
+        HtmlDocument doc,
+        string normalizedHtml,
+        string pageUrl,
+        HashSet<string> visited)
     {
         List<string> urls = new List<string>();
-        HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        visited.Add(pageUrl);
 
         HtmlNodeCollection? iframes = doc.DocumentNode.SelectNodes("//iframe[@src or @data-src or @data-lazy-src or @data-litespeed-src]");
         if (iframes != null)
@@ -786,6 +1151,11 @@ public class ConfigurableDleSource : IVideoSource
             if (Uri.TryCreate(referer, UriKind.Absolute, out Uri? refererUri))
             {
                 request.Headers.Referrer = refererUri;
+            }
+
+            if (url.Contains("/engine/ajax/", StringComparison.OrdinalIgnoreCase))
+            {
+                request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
             }
 
             using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken);
