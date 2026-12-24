@@ -69,12 +69,19 @@ public class ConfigurableDleSource : IVideoSource
                     string? movieHtml = await FetchHtmlAsync(movieUrl, searchUrl, diagnostics, cancellationToken);
                     if (string.IsNullOrWhiteSpace(movieHtml))
                     {
+                        diagnostics.Add($"pick score={score} url={movieUrl} html=empty");
                         continue;
                     }
 
                     List<StreamItem> extracted = await ExtractStreamsAsync(movieHtml, movieUrl, movieTitle, request, diagnostics, cancellationToken);
                     List<StreamItem> uaOnly = UkrainianAudioFilter.FilterList(extracted, siteIsUkrainianFirst: true);
+                    diagnostics.Add($"pick score={score} url={movieUrl} extracted={extracted.Count} ua={uaOnly.Count}");
                     collected.AddRange(uaOnly);
+
+                    if (options.RequiresFlareSolverr && collected.Count > 0)
+                    {
+                        break;
+                    }
                 }
 
                 if (collected.Count > 0)
@@ -404,54 +411,126 @@ public class ConfigurableDleSource : IVideoSource
 
         HtmlDocument doc = new HtmlDocument();
         doc.LoadHtml(html);
-        HtmlNodeCollection? iframes = doc.DocumentNode.SelectNodes("//iframe[@src or @data-src]");
-        if (iframes != null)
+
+        List<string> playerUrls = ExtractPlayerUrls(doc, normalized, pageUrl);
+        int maxPlayers = 10;
+        if (options.RequiresFlareSolverr)
         {
-            HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (HtmlNode iframe in iframes.Take(6))
+            maxPlayers = 4;
+        }
+
+        int fetchedCount = 0;
+        foreach (string playerUrl in playerUrls.Take(maxPlayers))
+        {
+            string? playerHtml = await FetchHtmlAsync(playerUrl, pageUrl, diagnostics, cancellationToken);
+            if (string.IsNullOrWhiteSpace(playerHtml))
             {
-                string rawSrc = iframe.GetAttributeValue("src", "");
-                if (string.IsNullOrWhiteSpace(rawSrc))
-                {
-                    rawSrc = iframe.GetAttributeValue("data-src", "");
-                }
-
-                if (rawSrc.StartsWith("//"))
-                {
-                    rawSrc = "https:" + rawSrc;
-                }
-
-                if (rawSrc.Contains("/trailer/", StringComparison.OrdinalIgnoreCase) ||
-                    rawSrc.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
-                    rawSrc.Contains("youtu.be", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (!rawSrc.StartsWith("http", StringComparison.OrdinalIgnoreCase) || !visited.Add(rawSrc))
-                {
-                    continue;
-                }
-
-                string? playerHtml = await FetchHtmlAsync(rawSrc, pageUrl, diagnostics, cancellationToken);
-                if (!string.IsNullOrWhiteSpace(playerHtml))
-                {
-                    string playerNormalized = WebUtility.HtmlDecode(playerHtml).Replace(@"\/", "/");
-                    results.AddRange(ScanDirectMediaUrls(playerNormalized, rawSrc, title));
-                }
+                diagnostics.Add($"player empty url={Shorten(playerUrl, 120)}");
+                continue;
             }
+
+            fetchedCount = fetchedCount + 1;
+            string playerNormalized = WebUtility.HtmlDecode(playerHtml).Replace(@"\/", "/");
+            List<StreamItem> foundInPlayer = ScanDirectMediaUrls(playerNormalized, playerUrl, title);
+            diagnostics.Add($"player url={Shorten(playerUrl, 120)} raw={foundInPlayer.Count}");
+            results.AddRange(foundInPlayer);
         }
 
         List<StreamItem> deduplicated = Deduplicate(results);
         if (string.Equals(request.MediaType, "tv", StringComparison.OrdinalIgnoreCase))
         {
-            return FilterByEpisode(deduplicated, request.Season, request.Episode);
+            List<StreamItem> filtered = FilterByEpisode(deduplicated, request.Season, request.Episode, diagnostics);
+            diagnostics.Add($"players={playerUrls.Count} fetched={fetchedCount} raw={deduplicated.Count} ep={filtered.Count}");
+            return filtered;
         }
 
+        diagnostics.Add($"players={playerUrls.Count} fetched={fetchedCount} raw={deduplicated.Count}");
         return deduplicated.Take(8).ToList();
     }
 
-    private static List<StreamItem> FilterByEpisode(List<StreamItem> items, int season, int episode)
+    private static List<string> ExtractPlayerUrls(HtmlDocument doc, string normalizedHtml, string pageUrl)
+    {
+        List<string> urls = new List<string>();
+        HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        visited.Add(pageUrl);
+
+        HtmlNodeCollection? iframes = doc.DocumentNode.SelectNodes("//iframe[@src or @data-src or @data-lazy-src or @data-litespeed-src]");
+        if (iframes != null)
+        {
+            string[] attrs = ["src", "data-src", "data-lazy-src", "data-litespeed-src"];
+            foreach (HtmlNode iframe in iframes)
+            {
+                foreach (string attr in attrs)
+                {
+                    string rawSrc = iframe.GetAttributeValue(attr, "");
+                    if (TryNormalizePlayerUrl(rawSrc, pageUrl, out string normalizedUrl) && visited.Add(normalizedUrl))
+                    {
+                        urls.Add(normalizedUrl);
+                    }
+                }
+            }
+        }
+
+        MatchCollection embeddedMatches = Regex.Matches(
+            normalizedHtml,
+            @"(?:https?:)?//(?:[a-z0-9-]+\.)?(?:ashdi\.vip|tortuga\.wtf|zetvideo\.net|hdvbua\.pro)/(?:vod|serial|embed|vid)/[^""'\s<>()\[\],;\\]+",
+            RegexOptions.IgnoreCase);
+
+        foreach (Match match in embeddedMatches)
+        {
+            if (TryNormalizePlayerUrl(match.Value, pageUrl, out string normalizedUrl) && visited.Add(normalizedUrl))
+            {
+                urls.Add(normalizedUrl);
+            }
+        }
+
+        return urls;
+    }
+
+    private static bool TryNormalizePlayerUrl(string rawSrc, string pageUrl, out string normalizedUrl)
+    {
+        normalizedUrl = "";
+        if (string.IsNullOrWhiteSpace(rawSrc))
+        {
+            return false;
+        }
+
+        string candidate = WebUtility.HtmlDecode(rawSrc).Trim().TrimEnd('.', ',', ';', '\\');
+        if (candidate.StartsWith("//", StringComparison.Ordinal))
+        {
+            candidate = "https:" + candidate;
+        }
+        else if (candidate.StartsWith("/", StringComparison.Ordinal) && Uri.TryCreate(pageUrl, UriKind.Absolute, out Uri? baseUri))
+        {
+            if (Uri.TryCreate(baseUri, candidate, out Uri? resolvedUri))
+            {
+                candidate = resolvedUri.ToString();
+            }
+        }
+
+        if (!candidate.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (candidate.Contains("/trailer/", StringComparison.OrdinalIgnoreCase) ||
+            candidate.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+            candidate.Contains("youtu.be", StringComparison.OrdinalIgnoreCase) ||
+            candidate.Contains("recaptcha", StringComparison.OrdinalIgnoreCase) ||
+            candidate.Contains("challenges.cloudflare", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        normalizedUrl = candidate;
+        return true;
+    }
+
+    private static List<StreamItem> FilterByEpisode(
+        List<StreamItem> items,
+        int season,
+        int episode,
+        List<string> diagnostics)
     {
         bool anyHasEpisodeTag = false;
         List<StreamItem> exactMatches = new List<StreamItem>();
@@ -471,6 +550,10 @@ public class ConfigurableDleSource : IVideoSource
 
         if (anyHasEpisodeTag)
         {
+            if (exactMatches.Count == 0 && items.Count > 0)
+            {
+                diagnostics.Add($"epFilter=0/{items.Count} want=S{season:D2}E{episode:D2} sample={Shorten(items[0].Url, 120)}");
+            }
             return exactMatches;
         }
 
@@ -483,7 +566,8 @@ public class ConfigurableDleSource : IVideoSource
         episode = 0;
 
         string pathOnly = url.Split('?')[0];
-        Match seMatch = Regex.Match(pathOnly, @"(?:^|[./_\-\s])s0*(\d{1,2})e0*(\d{1,3})(?:$|[./_\-\s])", RegexOptions.IgnoreCase);
+
+        Match seMatch = Regex.Match(pathOnly, @"(?:^|[^a-z0-9])s0*(\d{1,2})[./_\-\s]?e0*(\d{1,3})(?:$|[^a-z0-9])", RegexOptions.IgnoreCase);
         if (seMatch.Success &&
             int.TryParse(seMatch.Groups[1].Value, out season) &&
             int.TryParse(seMatch.Groups[2].Value, out episode))
@@ -491,10 +575,26 @@ public class ConfigurableDleSource : IVideoSource
             return true;
         }
 
-        Match xMatch = Regex.Match(pathOnly, @"(?:^|[./_\-\s])(\d{1,2})x0*(\d{1,3})(?:$|[./_\-\s])", RegexOptions.IgnoreCase);
+        Match xMatch = Regex.Match(pathOnly, @"(?:^|[^a-z0-9])(\d{1,2})x0*(\d{1,3})(?:$|[^a-z0-9])", RegexOptions.IgnoreCase);
         if (xMatch.Success &&
             int.TryParse(xMatch.Groups[1].Value, out season) &&
             int.TryParse(xMatch.Groups[2].Value, out episode))
+        {
+            return true;
+        }
+
+        Match hdvbMatch = Regex.Match(pathOnly, @"/stream/\d{4}/\d+/0*(\d{1,2})/0*(\d{1,3})/\d+(?:/|$)", RegexOptions.IgnoreCase);
+        if (hdvbMatch.Success &&
+            int.TryParse(hdvbMatch.Groups[1].Value, out season) &&
+            int.TryParse(hdvbMatch.Groups[2].Value, out episode))
+        {
+            return true;
+        }
+
+        Match seasonEpisodeMatch = Regex.Match(pathOnly, @"/season[-_/]?0*(\d{1,2})/episode[-_/]?0*(\d{1,3})(?:/|$)", RegexOptions.IgnoreCase);
+        if (seasonEpisodeMatch.Success &&
+            int.TryParse(seasonEpisodeMatch.Groups[1].Value, out season) &&
+            int.TryParse(seasonEpisodeMatch.Groups[2].Value, out episode))
         {
             return true;
         }
@@ -510,10 +610,10 @@ public class ConfigurableDleSource : IVideoSource
             @"(?:https?:)?//[^""'\s<>()\[\],;]+\.(?:m3u8|mp4)[^""'\s<>()\[\],;]*",
             RegexOptions.IgnoreCase);
 
-        foreach (Match match in matches.Take(300))
+        foreach (Match match in matches.Take(3000))
         {
-            string url = match.Value.TrimEnd('.', ',', ';');
-            if (url.StartsWith("//"))
+            string url = match.Value.TrimEnd('.', ',', ';', '\\');
+            if (url.StartsWith("//", StringComparison.Ordinal))
             {
                 url = "https:" + url;
             }
@@ -601,6 +701,7 @@ public class ConfigurableDleSource : IVideoSource
                 return htmlElement.GetString();
             }
 
+            diagnostics.Add($"flaresolverr empty-solution url={Shorten(url, 120)}");
             return null;
         }
         catch (Exception ex)
@@ -640,6 +741,16 @@ public class ConfigurableDleSource : IVideoSource
     {
         string cleaned = Regex.Replace(text.ToLowerInvariant(), @"[^\p{L}\p{N}]+", " ");
         return Regex.Replace(cleaned, @"\s+", " ").Trim();
+    }
+
+    private static string Shorten(string value, int maxLength)
+    {
+        if (value.Length <= maxLength)
+        {
+            return value;
+        }
+
+        return value.Substring(0, maxLength) + "...";
     }
 
     private static List<StreamItem> Deduplicate(List<StreamItem> items)
