@@ -23,12 +23,16 @@
             param: {
                 name: STORAGE_URL_KEY,
                 type: 'input',
-                placeholder: 'http://192.168.0.100:5000',
+                values: '',
                 default: ''
             },
             field: {
                 name: 'Адреса бекенду',
-                description: 'Локальна або тунельна адреса вашого UaLampa.Api'
+                description: 'Наприклад: http://192.168.0.120:5000'
+            },
+            onChange: function (value) {
+                Lampa.Storage.set(STORAGE_URL_KEY, value);
+                Lampa.Settings.update();
             }
         });
     }
