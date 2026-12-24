@@ -2,8 +2,23 @@ services:
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
     container_name: ualampa-flaresolverr
+    restart: unless-stopped
     ports:
       - "8191:8191"
     environment:
       - LOG_LEVEL=info
+
+  ualampa-api:
+    build:
+      context: ./backend/UaLampa.Api
+      dockerfile: Dockerfile
+    container_name: ualampa-api
     restart: unless-stopped
+    depends_on:
+      - flaresolverr
+    ports:
+      - "5000:5000"
+    environment:
+      - PORT=5000
+      - FLARESOLVERR_URL=http://flaresolverr:8191
+      - PUBLIC_BASE_URL=http://192.168.0.120:5000
