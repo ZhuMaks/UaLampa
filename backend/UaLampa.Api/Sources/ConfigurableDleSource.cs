@@ -534,9 +534,9 @@ public class ConfigurableDleSource : IVideoSource
             return results;
         }
 
-        long unixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long unixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         string origin = baseUri.GetLeftPart(UriPartial.Authority);
-        string ajaxUrl = $"{origin}/engine/ajax/playlists.php?news_id={newsId}&xfield=playlist&time={unixMs}";
+        string ajaxUrl = $"{origin}/engine/ajax/playlists.php?news_id={newsId}&xfield=playlist&time={unixSeconds}";
 
         string? rawResponse = await FetchHtmlAsync(ajaxUrl, pageUrl, diagnostics, cancellationToken);
         if (string.IsNullOrWhiteSpace(rawResponse))
@@ -619,11 +619,23 @@ public class ConfigurableDleSource : IVideoSource
 
         foreach ((string entryUrl, string entryLabel) in entriesToFetch.Take(maxPlayers))
         {
+            string voiceLabel = "Українська";
+            Match voiceMatch = Regex.Match(entryLabel, @"\[([^\]]+)\]$");
+            if (voiceMatch.Success)
+            {
+                string parsedVoice = voiceMatch.Groups[1].Value.Trim();
+                if (parsedVoice.Contains("субтитри", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                voiceLabel = parsedVoice;
+            }
+
             if (IsDirectMediaUrl(entryUrl))
             {
                 string quality = DetectQuality(entryUrl);
                 bool needsProxy = entryUrl.Contains("ashdi.vip", StringComparison.OrdinalIgnoreCase);
-                StreamItem directItem = new StreamItem(Name, quality, "Українська", title, entryUrl, pageUrl, needsProxy);
+                StreamItem directItem = new StreamItem(Name, quality, voiceLabel, title, entryUrl, pageUrl, needsProxy);
                 if (isTv && matchedByLabel)
                 {
                     directItem = AddEpisodeSuffixIfMissing(directItem, request.Season, request.Episode);
@@ -645,13 +657,14 @@ public class ConfigurableDleSource : IVideoSource
 
             foreach (StreamItem stream in found)
             {
+                StreamItem withVoice = stream with { VoiceLabel = voiceLabel };
                 if (isTv && matchedByLabel)
                 {
-                    results.Add(AddEpisodeSuffixIfMissing(stream, request.Season, request.Episode));
+                    results.Add(AddEpisodeSuffixIfMissing(withVoice, request.Season, request.Episode));
                 }
                 else
                 {
-                    results.Add(stream);
+                    results.Add(withVoice);
                 }
             }
         }
@@ -689,10 +702,17 @@ public class ConfigurableDleSource : IVideoSource
                 continue;
             }
 
-            string label = NormalizeWhitespace(HtmlEntity.DeEntitize(node.InnerText));
-            if (string.IsNullOrWhiteSpace(label))
+            string episodeText = NormalizeWhitespace(HtmlEntity.DeEntitize(node.InnerText));
+            if (string.IsNullOrWhiteSpace(episodeText))
             {
-                label = NormalizeWhitespace(HtmlEntity.DeEntitize(node.GetAttributeValue("title", "")));
+                episodeText = NormalizeWhitespace(HtmlEntity.DeEntitize(node.GetAttributeValue("title", "")));
+            }
+
+            string voice = NormalizeWhitespace(HtmlEntity.DeEntitize(node.GetAttributeValue("data-voice", "")));
+            string label = episodeText;
+            if (!string.IsNullOrWhiteSpace(voice))
+            {
+                label = $"{episodeText} [{voice}]";
             }
 
             entries.Add((normalizedUrl, label));
